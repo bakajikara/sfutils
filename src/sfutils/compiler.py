@@ -935,7 +935,12 @@ class SoundFontCompiler(ABC):
             sample_name = generators["sample"]
             sample_channel = generators.get("sample_channel")
             key = (sample_name, sample_channel) if sample_channel else sample_name
-            sample_id = sample_name_to_id.get(key, 0)
+            if key not in sample_name_to_id:
+                raise ValueError(
+                    f"Sample reference not found: \"{sample_name}\""
+                    + (f" (channel={sample_channel})" if sample_channel else "")
+                )
+            sample_id = sample_name_to_id[key]
             igen_data.append(struct.pack("<HH", 53, sample_id))
 
     def _build_presets_chunk(self):
@@ -1016,9 +1021,9 @@ class SoundFontCompiler(ABC):
         # instrument last
         if "instrument" in generators:
             inst_ref = generators["instrument"]
-            inst_id = inst_name_to_id.get(inst_ref, 0)
-            if inst_id == 0 and inst_ref not in inst_name_to_id:
-                print(f"Warning: Instrument \"{inst_ref}\" not found in mapping")
+            if inst_ref not in inst_name_to_id:
+                raise ValueError(f"Instrument reference not found: \"{inst_ref}\"")
+            inst_id = inst_name_to_id[inst_ref]
             pgen_data.append(struct.pack("<HH", 41, inst_id))
 
 
