@@ -26,6 +26,19 @@ from .compiler import SoundFontCompiler
 from .decompiler import SoundFontDecompiler
 
 
+def _confirm_overwrite(target: Path, action_label: str) -> bool:
+    """Prompts for overwrite confirmation; returns False if cancelled or stdin is non-interactive."""
+    try:
+        response = input(f"Warning: \"{target}\" already exists. Overwrite? (y/n): ")
+    except EOFError:
+        print(f"{action_label} cancelled (non-interactive stdin; use --force to overwrite).")
+        return False
+    if response.lower() != "y":
+        print(f"{action_label} cancelled.")
+        return False
+    return True
+
+
 def _build_root_parser():
     p = argparse.ArgumentParser(prog="sfutils", description="sfutils command-line tool")
     sub = p.add_subparsers(dest="command", required=True)
@@ -85,9 +98,7 @@ def main(argv=None):
 
             # Warn if output file exists (unless --force is used)
             if out.exists() and not args.force:
-                response = input(f"Warning: \"{out}\" already exists. Overwrite? (y/n): ")
-                if response.lower() != "y":
-                    print("Compilation cancelled.")
+                if not _confirm_overwrite(out, "Compilation"):
                     return 0
 
             # Validate quality parameter if provided
@@ -121,9 +132,7 @@ def main(argv=None):
 
             # Warn if output directory exists (unless --force is used)
             if outdir.exists() and not args.force:
-                response = input(f"Warning: \"{outdir}\" already exists. Overwrite? (y/n): ")
-                if response.lower() != "y":
-                    print("Decompilation cancelled.")
+                if not _confirm_overwrite(outdir, "Decompilation"):
                     return 0
 
             decompiler = SoundFontDecompiler(sf, outdir, split_stereo=args.split_stereo)
