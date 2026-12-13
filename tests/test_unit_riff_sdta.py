@@ -210,3 +210,36 @@ def test_parser_validates_riff_chunk_sizes(tmp_path):
     p3 = SoundFontParser(trailing)
     p3.parse()
     assert len(p3.get_sample_headers()) == 1
+
+
+def test_parser_reads_unpadded_odd_sf3(tmp_path):
+    """Parser recovers leniently when RIFF pad bytes are missing after odd-sized chunks."""
+    from tests.sf_builder import build_sf_bytes, pack_bag, pack_gen, pack_inst, pack_phdr, pack_shdr
+
+    ogg_bytes = b""
+    for n in range(400, 700):
+        candidate = make_ogg_bytes(tmp_path, f"odd_{n}.ogg", num_samples=n)
+        if len(candidate) % 2 == 1:
+            ogg_bytes = candidate
+            break
+    assert len(ogg_bytes) % 2 == 1
+
+    raw_smpl = b"smpl" + struct.pack("<I", len(ogg_bytes)) + ogg_bytes
+    raw_sdta = b"LIST" + struct.pack("<I", 4 + len(raw_smpl)) + b"sdta" + raw_smpl
+
+    sf3_path = tmp_path / "unpadded_odd.sf3"
+    sf3_path.write_bytes(build_sf_bytes(
+        version=(3, 1),
+        raw_sdta_chunk=raw_sdta,
+        phdr_records=[pack_phdr("P", 0, 0, 0)],
+        pbag_records=[pack_bag(0, 0)],
+        pgen_records=[pack_gen(41, 0, unsigned=True)],
+        inst_records=[pack_inst("I", 0)],
+        ibag_records=[pack_bag(0, 0)],
+        igen_records=[pack_gen(53, 0, unsigned=True)],
+        shdr_records=[pack_shdr("OddOgg", 0, len(ogg_bytes), 0, 0, 44100, 60, 0, 0, 0x0011)],
+    ))
+
+    out_dir = tmp_path / "out_unpadded"
+    SoundFontDecompiler(sf3_path, out_dir).decompile()
+    assert (out_dir / "samples" / "OddOgg.ogg").read_bytes() == ogg_bytes

@@ -143,6 +143,19 @@ class SoundFontParser:
             return max_size
         return sub_size
 
+    def _skip_pad_byte(self, limit, chunk_label):
+        """
+        Skips a RIFF alignment pad byte if present within limit.
+        Recovers leniently when the pad byte is missing.
+        """
+        if self.file.tell() >= limit:
+            return
+        pos = self.file.tell()
+        pad = self.file.read(1)
+        if pad != b"\x00":
+            print(f"  Warning: Missing RIFF pad byte after odd-sized chunk '{chunk_label}'; continuing leniently.")
+            self.file.seek(pos)
+
     def _parse_chunks(self, riff_end, info_only=False):
         """
         Parses INFO, sdta, and pdta chunks.
@@ -180,7 +193,7 @@ class SoundFontParser:
 
                 # Align to next word
                 if chunk_size % 2:
-                    self.file.seek(1, 1)
+                    self._skip_pad_byte(riff_end, chunk_id.decode("ascii", errors="ignore"))
 
             except EOFError:
                 break
@@ -200,7 +213,7 @@ class SoundFontParser:
 
             # Handle padding
             if sub_size % 2:
-                self.file.read(1)
+                self._skip_pad_byte(chunk_end, sub_id.decode("ascii", errors="ignore"))
 
             self._store_info_data(sub_id, data)
 
@@ -258,7 +271,7 @@ class SoundFontParser:
 
             # Handle padding
             if sub_size % 2:
-                self.file.read(1)
+                self._skip_pad_byte(chunk_end, sub_id.decode("ascii", errors="ignore"))
 
     def _parse_pdta_list(self, size):
         """
@@ -283,7 +296,7 @@ class SoundFontParser:
 
             # Handle padding
             if sub_size % 2:
-                self.file.read(1)
+                self._skip_pad_byte(chunk_end, sub_id_str)
 
     def _get_pdta_records(self, chunk_name, record_size, terminator):
         """
