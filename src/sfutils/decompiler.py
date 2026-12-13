@@ -16,6 +16,7 @@ This tool expands a SoundFont file into the following structure:
 import os
 import sys
 import json
+import threading
 from pathlib import Path
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from abc import ABC, abstractmethod
@@ -89,6 +90,14 @@ class SoundFontDecompiler(ABC):
         # Track existing files in the output directory
         self.existing_files_map = {}  # Maps basename -> full path
         self.written_files = set()  # Track files written during this run
+        self._written_files_lock = threading.Lock()
+
+    def _record_written_file(self, path):
+        """
+        Thread-safely records a written output path.
+        """
+        with self._written_files_lock:
+            self.written_files.add(path)
 
     def decompile(self):
         """
@@ -515,11 +524,11 @@ class SoundFontDecompiler(ABC):
 
         # Write audio data
         self._write_single_channel_audio_data(audio_path, header, smpl_data, sm24_data)
-        self.written_files.add(audio_path)
+        self._record_written_file(audio_path)
 
         # Save metadata to JSON (as relative positions)
         self._write_sample_metadata(json_path, basename, sample_type, header)
-        self.written_files.add(json_path)
+        self._record_written_file(json_path)
 
         return {idx: basename}
 
@@ -756,11 +765,11 @@ class _SF2Decompiler(SoundFontDecompiler):
 
         # Write audio data
         self._write_combined_stereo_audio_data(audio_path, left_h, right_h, smpl_data, sm24_data)
-        self.written_files.add(audio_path)
+        self._record_written_file(audio_path)
 
         # Save metadata to JSON (as relative positions)
         self._write_sample_metadata(json_path, basename, "stereo", left_h)
-        self.written_files.add(json_path)
+        self._record_written_file(json_path)
 
         return {
             left_idx: basename,
