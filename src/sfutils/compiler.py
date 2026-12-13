@@ -22,12 +22,7 @@ from pathlib import Path
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from abc import ABC, abstractmethod
 
-try:
-    import soundfile as sf
-except ImportError:
-    print("Error: soundfile library is required.")
-    print("Install it with: pip install soundfile")
-    sys.exit(1)
+import soundfile as sf
 
 from .constants import GENERATOR_IDS, SF_SAMPLETYPE_VORBIS
 from .riff import make_chunk, make_list_chunk, make_zstr

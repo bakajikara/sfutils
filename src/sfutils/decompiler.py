@@ -21,17 +21,8 @@ from pathlib import Path
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from abc import ABC, abstractmethod
 
-try:
-    import soundfile as sf
-except ImportError:
-    print("Error: soundfile library is required. Install it with: pip install soundfile")
-    sys.exit(1)
-
-try:
-    import numpy as np
-except ImportError:
-    print("Error: numpy library is required. Install it with: pip install numpy")
-    sys.exit(1)
+import numpy as np
+import soundfile as sf
 
 from .parser import SoundFontParser
 from .constants import GENERATOR_NAMES
