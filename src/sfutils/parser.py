@@ -31,6 +31,18 @@ def _truncate_at_null(s):
     return s
 
 
+def _decode_sf_bytes(raw: bytes) -> str:
+    """
+    Truncates raw bytes at the first null byte and decodes as UTF-8,
+    falling back to cp1252 for legacy non-UTF-8 SoundFont strings.
+    """
+    raw = raw.split(b"\x00", 1)[0]
+    try:
+        return raw.decode("utf-8")
+    except UnicodeDecodeError:
+        return raw.decode("cp1252", errors="replace")
+
+
 class SoundFontParser:
     """
     A parser for SoundFont files.
@@ -243,7 +255,7 @@ class SoundFontParser:
             self.info_data["rom_version"] = f"{major}.{minor:02d}"
         else:
             key = _truncate_at_null(sub_id.decode("ascii", errors="ignore"))
-            value = _truncate_at_null(data.decode("ascii", errors="ignore"))
+            value = _decode_sf_bytes(data)
             if key == "isng":
                 self.info_data["sound_engine"] = value
             elif key == "INAM":
@@ -349,7 +361,7 @@ class SoundFontParser:
         records, terminal = self._get_pdta_records("phdr", 38)
         headers = []
         for r in records:
-            name = _truncate_at_null(r[0:20].decode("ascii", errors="ignore"))
+            name = _decode_sf_bytes(r[0:20])
             values = struct.unpack("<HHHIII", r[20:38])
             headers.append({
                 "name": name,
@@ -376,7 +388,7 @@ class SoundFontParser:
         records, terminal = self._get_pdta_records("inst", 22)
         headers = []
         for r in records:
-            name = _truncate_at_null(r[0:20].decode("ascii", errors="ignore"))
+            name = _decode_sf_bytes(r[0:20])
             bag_ndx = struct.unpack("<H", r[20:22])[0]
             headers.append({"name": name, "bag_ndx": bag_ndx})
         if terminal is not None:
@@ -395,7 +407,7 @@ class SoundFontParser:
         records, _ = self._get_pdta_records("shdr", 46)
         headers = []
         for r in records:
-            name = _truncate_at_null(r[0:20].decode("ascii", errors="ignore"))
+            name = _decode_sf_bytes(r[0:20])
             values = struct.unpack("<IIIIIBbHH", r[20:46])
             headers.append({
                 "name": name,

@@ -33,7 +33,7 @@ from .constants import (
     SF_SAMPLETYPE_VORBIS,
     UNSIGNED_GENERATOR_IDS,
 )
-from .riff import make_chunk, make_list_chunk, make_zstr
+from .riff import make_chunk, make_fixed_str, make_list_chunk, make_zstr
 
 # ffmpeg is only required for SF3 compilation from non-OGG sources
 # Import it conditionally when needed
@@ -873,7 +873,7 @@ class SoundFontCompiler(ABC):
                 sample_name_to_id[(base_name, channel)] = i
 
         for inst in self.instruments:
-            name = inst["name"][:20].ljust(20, "\x00").encode("ascii")
+            name = make_fixed_str(inst["name"], 20)
             bag_ndx = len(ibag_data)
             self._check_uint16_limit("ibag", bag_ndx)
             inst_record = struct.pack("<20sH", name, bag_ndx)
@@ -994,7 +994,7 @@ class SoundFontCompiler(ABC):
         inst_name_to_id = {inst["name"]: i for i, inst in enumerate(self.instruments)}
 
         for preset in self.presets:
-            name = preset["name"][:20].ljust(20, "\x00").encode("ascii")
+            name = make_fixed_str(preset["name"], 20)
             bag_ndx = len(pbag_data)
             self._check_uint16_limit("pbag", bag_ndx)
             phdr_record = struct.pack(
@@ -1111,11 +1111,9 @@ class _SF2Compiler(SoundFontCompiler):
         if sample.get("_is_stereo"):
             channel = sample.get("_channel")
             suffix = "_L" if channel == "left" else "_R"
-            name = f"{base_name[:20 - len(suffix)]}{suffix}"
+            name_bytes = make_fixed_str(base_name, 20, suffix=suffix)
         else:
-            name = base_name[:20]
-
-        name_bytes = name.ljust(20, "\x00").encode("ascii")
+            name_bytes = make_fixed_str(base_name, 20)
 
         # Use absolute positions calculated earlier
         start = sample.get("_absolute_start", 0)
@@ -1268,11 +1266,9 @@ class _SF3Compiler(SoundFontCompiler):
         if sample.get("_is_stereo"):
             channel = sample.get("_channel")
             suffix = "_L" if channel == "left" else "_R"
-            name = f"{base_name[:20 - len(suffix)]}{suffix}"
+            name_bytes = make_fixed_str(base_name, 20, suffix=suffix)
         else:
-            name = base_name[:20]
-
-        name_bytes = name.ljust(20, "\x00").encode("ascii")
+            name_bytes = make_fixed_str(base_name, 20)
 
         # SF3: Start/end are absolute byte offsets in smpl chunk
         start = sample.get("_absolute_start", 0)
