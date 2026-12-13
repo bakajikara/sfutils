@@ -1422,26 +1422,3 @@ class _SF3Compiler(SoundFontCompiler):
             # Clean up temporary file
             if os.path.exists(tmp_output_path):
                 os.unlink(tmp_output_path)
-
-
-def main():
-    """
-    Main function to run the SoundFont compiler.
-    """
-    if len(sys.argv) < 3:
-        print(f"Usage: python {sys.argv[0]} <input_directory> <output_file>")
-        sys.exit(1)
-
-    input_dir = sys.argv[1]
-    output_sf = sys.argv[2]
-
-    if not os.path.exists(input_dir):
-        print(f"Error: Directory not found - {input_dir}")
-        sys.exit(1)
-
-    compiler = SoundFontCompiler(input_dir, output_sf)
-    compiler.compile()
-
-
-if __name__ == "__main__":
-    main()

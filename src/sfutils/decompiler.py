@@ -910,30 +910,3 @@ class _SF3Decompiler(SoundFontDecompiler):
 
         with open(path, "w", encoding="utf-8") as f:
             json.dump(metadata, f, indent=2, ensure_ascii=False)
-
-
-def main():
-    """
-    Main function to run the SoundFont decompiler.
-    """
-    if len(sys.argv) < 3:
-        print(f"Usage: python {sys.argv[0]} <input_file> <output_directory>")
-        sys.exit(1)
-
-    sf_file = sys.argv[1]
-    output_dir = sys.argv[2]
-
-    if not os.path.exists(sf_file):
-        print(f"Error: File not found - {sf_file}")
-        sys.exit(1)
-
-    try:
-        decompiler = SoundFontDecompiler(sf_file, output_dir)
-        decompiler.decompile()
-    except Exception as e:
-        print(f"An error occurred: {e}")
-        sys.exit(1)
-
-
-if __name__ == "__main__":
-    main()
