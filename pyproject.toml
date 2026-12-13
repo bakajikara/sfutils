@@ -16,9 +16,20 @@ dependencies = [
   "ffmpeg-python"
 ]
 
+[project.optional-dependencies]
+dev = [
+  "pytest"
+]
+
 [project.scripts]
 sfutils = "sfutils.cli:main"
 
 [tool.setuptools]
 package-dir = {"" = "src"}
 packages.find = { where = ["src"], exclude = ["tests", "tools", "tests.*", "tools.*"] }
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]
+python_files = ["test_unit_*.py"]
+
