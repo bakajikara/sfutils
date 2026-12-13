@@ -217,14 +217,13 @@ class SoundFontCompiler(ABC):
             self.bank_info = json.load(f)
 
         # Parse and store the version for later use
-        # Use format-specific major version (2 for SF2, 3 for SF3)
-        # and minor version from info.json
+        # Preserve minor version only when major version matches target format
         default_version = self._get_default_soundfont_version()
-        major, _ = map(int, default_version.split("."))
+        target_major, default_minor = map(int, default_version.split("."))
         version = self.bank_info.get("version", default_version)
-        _, minor = map(int, version.split("."))
-        self.sf_major_version = major
-        self.sf_minor_version = minor
+        src_major, src_minor = map(int, str(version).split(".")[:2])
+        self.sf_major_version = target_major
+        self.sf_minor_version = src_minor if src_major == target_major else default_minor
 
         print(f"  Loaded: info.json")
 
