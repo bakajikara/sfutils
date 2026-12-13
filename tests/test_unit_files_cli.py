@@ -8,7 +8,7 @@ import soundfile as sf
 
 from sfutils import SoundFontCompiler, SoundFontDecompiler, SoundFontParser
 from sfutils.cli import main
-from tests.sf_builder import build_minimal_sf2
+from tests.sf_builder import build_minimal_sf2, write_sf_project
 
 
 def test_cli_compile_default_output_path_with_dotted_directory(tmp_path, monkeypatch):
@@ -72,3 +72,24 @@ def test_separated_json_and_audio_subdirectories_compile(tmp_path):
     parser = SoundFontParser(rebuilt)
     parser.parse()
     assert len(parser.get_sample_headers()) == 1
+
+
+def test_long_stereo_sample_name_preserves_lr_suffix(tmp_path):
+    """Long stereo sample names truncate the base name while preserving _L/_R."""
+    base_name = "GrandPiano_Forte_C4"
+    src_dir = write_sf_project(
+        tmp_path / "long_stereo",
+        bank_name="LongName",
+        sample_name=base_name,
+        sample_type="stereo",
+    )
+    sf.write(src_dir / "samples" / f"{base_name}.flac", np.zeros((100, 2), dtype=np.int16), 44100, subtype="PCM_16")
+
+    out_sf2 = tmp_path / "long.sf2"
+    SoundFontCompiler(src_dir, str(out_sf2)).compile()
+
+    parser = SoundFontParser(out_sf2)
+    parser.parse()
+    names = [s["name"] for s in parser.get_sample_headers()]
+    assert names == ["GrandPiano_Forte_C_L", "GrandPiano_Forte_C_R"]
+    assert all(len(n) <= 20 for n in names)

@@ -1085,7 +1085,8 @@ class _SF2Compiler(SoundFontCompiler):
         base_name = sample["sample_name"]
         if sample.get("_is_stereo"):
             channel = sample.get("_channel")
-            name = f"{base_name}_L"[:20] if channel == "left" else f"{base_name}_R"[:20]
+            suffix = "_L" if channel == "left" else "_R"
+            name = f"{base_name[:20 - len(suffix)]}{suffix}"
         else:
             name = base_name[:20]
 
@@ -1241,7 +1242,8 @@ class _SF3Compiler(SoundFontCompiler):
         base_name = sample["sample_name"]
         if sample.get("_is_stereo"):
             channel = sample.get("_channel")
-            name = f"{base_name}_L"[:20] if channel == "left" else f"{base_name}_R"[:20]
+            suffix = "_L" if channel == "left" else "_R"
+            name = f"{base_name[:20 - len(suffix)]}{suffix}"
         else:
             name = base_name[:20]
 
