@@ -626,12 +626,22 @@ class SoundFontDecompiler(ABC):
         - Unknown generator ops are returned using a "unknown_<oper>" name.
         """
         generators = {}
-        for gen in gen_records:
-            gen_name = GENERATOR_NAMES.get(gen["oper"], f"unknown_{gen["oper"]}")
+        for gen_idx, gen in enumerate(gen_records):
+            oper = gen["oper"]
+            gen_name = GENERATOR_NAMES.get(oper, f"unknown_{oper}")
             amount = gen["amount"]
+
+            # keyRange must be first, velRange only preceded by keyRange
+            if oper == 43 and gen_idx != 0:
+                print("  Warning: Ignoring misplaced keyRange generator (must be first in zone).")
+                continue
+            if oper == 44 and not (gen_idx == 0 or (gen_idx == 1 and gen_records[0]["oper"] == 43)):
+                print("  Warning: Ignoring misplaced velRange generator (must be first or preceded only by keyRange).")
+                continue
+
             # Special handling
-            if gen["oper"] == 53:  # sampleID -> renamed to sample
-                if amount < len(sample_headers):
+            if oper == 53:  # sampleID -> renamed to sample
+                if 0 <= amount < len(sample_headers):
                     sample_h = sample_headers[amount]
                     # Get from sample ID -> name mapping (handles duplicates)
                     final_name = self.sample_id_to_name.get(amount, sanitize_filename(sample_h["name"]))
@@ -641,7 +651,11 @@ class SoundFontDecompiler(ABC):
                         generators["sample_channel"] = "left" if sample_h["sample_type"] & 4 else "right"
                 else:
                     generators["sample"] = amount
-            elif gen["oper"] in [43, 44]:  # keyRange, velRange
+                # Ignore generators following sampleID
+                if gen_idx + 1 < len(gen_records):
+                    print("  Warning: Ignoring generator(s) appearing after sampleID in instrument zone.")
+                break
+            elif oper in [43, 44]:  # keyRange, velRange
                 lo = amount & 0xFF
                 hi = (amount >> 8) & 0xFF
                 generators[gen_name] = f"{lo}-{hi}"
@@ -660,14 +674,28 @@ class SoundFontDecompiler(ABC):
         - Unknown generator ops are returned using a "unknown_<oper>" key.
         """
         generators = {}
-        for gen in gen_records:
-            gen_name = GENERATOR_NAMES.get(gen["oper"], f"unknown_{gen["oper"]}")
+        for gen_idx, gen in enumerate(gen_records):
+            oper = gen["oper"]
+            gen_name = GENERATOR_NAMES.get(oper, f"unknown_{oper}")
             amount = gen["amount"]
+
+            # keyRange must be first, velRange only preceded by keyRange
+            if oper == 43 and gen_idx != 0:
+                print("  Warning: Ignoring misplaced keyRange generator (must be first in zone).")
+                continue
+            if oper == 44 and not (gen_idx == 0 or (gen_idx == 1 and gen_records[0]["oper"] == 43)):
+                print("  Warning: Ignoring misplaced velRange generator (must be first or preceded only by keyRange).")
+                continue
+
             # Special handling
-            if gen["oper"] == 41:  # instrument
+            if oper == 41:  # instrument
                 # Use instrument name if index is valid
-                generators[gen_name] = inst_headers[amount]["name"] if amount < len(inst_headers) else amount
-            elif gen["oper"] in [43, 44]:  # keyRange, velRange
+                generators[gen_name] = inst_headers[amount]["name"] if 0 <= amount < len(inst_headers) else amount
+                # Ignore generators following instrument
+                if gen_idx + 1 < len(gen_records):
+                    print("  Warning: Ignoring generator(s) appearing after instrument in preset zone.")
+                break
+            elif oper in [43, 44]:  # keyRange, velRange
                 lo = amount & 0xFF
                 hi = (amount >> 8) & 0xFF
                 generators[gen_name] = f"{lo}-{hi}"
