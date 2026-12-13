@@ -1163,8 +1163,8 @@ class _SF3Compiler(SoundFontCompiler):
             Tuple of (ogg_data_bytes, sample_rate, num_samples)
         """
         try:
-            # For SF3, we expect .ogg files
-            if audio_path.suffix.lower() == ".ogg":
+            # Pass through .ogg directly when no gain adjustment is requested
+            if audio_path.suffix.lower() == ".ogg" and self.gain_db == 0.0:
                 # Read raw Ogg Vorbis data directly
                 with open(audio_path, "rb") as f:
                     ogg_data = f.read()
@@ -1176,7 +1176,12 @@ class _SF3Compiler(SoundFontCompiler):
 
                 return ogg_data, None, sample_rate, num_samples
             else:
-                # If not .ogg, read as PCM and encode to Ogg Vorbis
+                if audio_path.suffix.lower() == ".ogg":
+                    print(
+                        f"  Warning: Re-encoding existing OGG file \"{audio_path.name}\" "
+                        f"to apply gain ({self.gain_db:+.1f} dB)."
+                    )
+                # Read as PCM and encode to Ogg Vorbis
                 ogg_data, samplerate, num_samples = self._encode_to_ogg_vorbis(audio_path, channel)
                 return ogg_data, None, samplerate, num_samples
         except Exception as e:
