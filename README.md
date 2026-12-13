@@ -130,22 +130,23 @@ Contains metadata for the entire SoundFont.
 ### samples/ Directory
 Each sample is saved in FLAC format (for SF2) or OGG Vorbis format (for SF3).
 
-For SF2 files, stereo-linked samples are automatically detected and combined into a single stereo FLAC file with two channels.\
+For SF2 files, stereo-linked samples with matching metadata are automatically detected and combined into a single stereo FLAC file with two channels (pairs with differing L/R length, sample rate, loop points, or pitch settings are automatically saved as separate mono files to preserve metadata).\
 For SF3 files, stereo samples are saved as separate mono OGG files (e.g., `sample_L.ogg` and `sample_R.ogg`).
 
 Each audio file has a corresponding .json file with the following information:
 
 - `sample_name`: Sample name
-- `sample_type`: "mono", "stereo_left", "stereo_right" or "stereo"
+- `sample_type`: `"mono"`, `"stereo_left"`, `"stereo_right"`, `"stereo"`, or `"linked"`
 - `start_loop`: Loop start position (relative to sample start)
 - `end_loop`: Loop end position (relative to sample start)
 - `original_key`: Original pitch (MIDI note number, 0-127)
 - `correction`: Pitch correction value (cents, -99 to 99)
+- Optional metadata preserved when applicable: `linked` (`false` for unpaired stereo halves), `is_rom` (`true` for ROM samples without an audio file), `sample_link` (for `"linked"` samples)
 
 **Audio Format:**
 - **SF2 decompilation**: Samples are saved as 16-bit or 24-bit FLAC files (losslessly compressed PCM)
   - 24-bit support is available via the sm24 chunk
-- **SF3 decompilation**: Samples are saved as OGG Vorbis files (preserving original compression)
+- **SF3 decompilation**: Vorbis-compressed samples are saved as OGG Vorbis files (preserving original compression); uncompressed PCM samples mixed in an SF3 file are saved as FLAC files
   - Stereo samples are saved as separate mono files
 
 ### instruments/ Directory
@@ -186,9 +187,10 @@ Filename format: `{bank:03d}-{preset:03d}_{name}.json`
 
 ### SF3 (SoundFont 3)
 - **Sample Format**: Ogg Vorbis (lossy compression)
-- **Decompilation**: Samples are saved as OGG files (preserving original encoding)
+- **Decompilation**: Vorbis samples are saved as OGG files (preserving original encoding); uncompressed PCM samples are saved as FLAC files
 - **Compilation**:
-  - OGG files are used directly (no re-encoding required)
+  - Mono OGG/OGA files are used directly when `--gain` is `0.0` (no re-encoding required)
+  - Specifying a non-zero `--gain` re-encodes existing OGG/OGA files (with a warning) so the gain is applied
   - Other audio formats supported by `soundfile` can be used and will be encoded to Ogg Vorbis
   - Encoding to Ogg Vorbis requires `ffmpeg-python` and FFmpeg
   - Quality can be controlled with `--quality` option (0.0-1.0, default: 0.8)
@@ -199,7 +201,7 @@ Filename format: `{bank:03d}-{preset:03d}_{name}.json`
     - Example: `--gain -1` reduces volume by 1 dB
 - **Stereo Handling**:
   - Decompilation: Stereo samples are saved as separate mono OGG files (`_L.ogg` and `_R.ogg`)
-  - Compilation: Mono samples are used as-is
+  - Compilation: Mono samples are used as-is; 2-channel stereo audio files (including stereo OGG/OGA) with `"sample_type": "stereo"` are split into separate mono Vorbis streams
 - **Version**: Defaults to 3.01
 
 The format is automatically detected during decompilation and determined by the output file extension during compilation.
