@@ -179,3 +179,34 @@ def test_sf2_sm24_validation_and_stereo_24bit_detection(tmp_path):
     data, _ = sf.read(flac_path, dtype="int32")
     assert np.all(((data[:, 0] >> 8) & 0xFF) == 0x37)
     assert np.all(((data[:, 1] >> 8) & 0xFF) == 0x00)
+
+
+def test_parser_validates_riff_chunk_sizes(tmp_path):
+    """Parser skips invalid LIST chunks, clamps oversized RIFF size, and ignores trailing data."""
+    from tests.sf_builder import build_minimal_sf2
+
+    base_bytes = build_minimal_sf2(tmp_path / "base.sf2").read_bytes()
+    inner_chunks = base_bytes[12:]
+
+    # Invalid LIST chunk with size 2 before valid chunks is skipped cleanly
+    bad_list = b"LIST" + struct.pack("<I", 2) + b"\x00\x00"
+    body = b"sfbk" + bad_list + inner_chunks
+    with_bad_list = tmp_path / "bad_list.sf2"
+    with_bad_list.write_bytes(b"RIFF" + struct.pack("<I", len(body)) + body)
+    p1 = SoundFontParser(with_bad_list)
+    p1.parse()
+    assert len(p1.get_sample_headers()) == 1
+
+    # RIFF header declaring extra bytes beyond EOF clamps cleanly
+    over_size = tmp_path / "oversized_riff.sf2"
+    over_size.write_bytes(b"RIFF" + struct.pack("<I", len(base_bytes) + 10) + base_bytes[8:])
+    p2 = SoundFontParser(over_size)
+    p2.parse()
+    assert len(p2.get_sample_headers()) == 1
+
+    # Trailing garbage beyond declared RIFF size is ignored
+    trailing = tmp_path / "trailing.sf2"
+    trailing.write_bytes(base_bytes + b"JUNK\xff\xff\xff\xff")
+    p3 = SoundFontParser(trailing)
+    p3.parse()
+    assert len(p3.get_sample_headers()) == 1

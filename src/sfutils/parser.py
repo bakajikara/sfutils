@@ -87,42 +87,96 @@ class SoundFontParser:
         """
         with open(self.filepath, "rb") as f:
             self.file = f
+            try:
+                # RIFF header
+                riff_id = f.read(4)
+                if riff_id != b"RIFF":
+                    raise ValueError("Not a RIFF file")
 
-            # RIFF header
-            riff_id = f.read(4)
-            if riff_id != b"RIFF":
-                raise ValueError("Not a RIFF file")
+                file_size_bytes = f.read(4)
+                if len(file_size_bytes) < 4:
+                    raise ValueError("Truncated RIFF header")
+                file_size = struct.unpack("<I", file_size_bytes)[0]
 
-            file_size = struct.unpack("<I", f.read(4))[0]
+                form_type = f.read(4)
+                if form_type != b"sfbk":
+                    raise ValueError("Not a SoundFont file")
 
-            form_type = f.read(4)
-            if form_type != b"sfbk":
-                raise ValueError("Not a SoundFont file")
+                # Validate RIFF size against actual file length
+                f.seek(0, 2)
+                actual_size = f.tell()
+                riff_end = 8 + file_size
+                if riff_end > actual_size:
+                    print(
+                        f"  Warning: RIFF header declares {riff_end} bytes, "
+                        f"but file has {actual_size} bytes; clamping."
+                    )
+                    riff_end = actual_size
+                f.seek(12)
 
-            # Parse the main chunks
-            self._parse_chunks(info_only=info_only)
+                # Parse the main chunks
+                self._parse_chunks(riff_end, info_only=info_only)
+            finally:
+                self.file = None
 
-    def _parse_chunks(self, info_only=False):
+    def _read_chunk_header(self, chunk_end, chunk_name):
+        """
+        Reads the next RIFF chunk header within chunk_end, or returns None if trailing bytes remain.
+        """
+        remaining = chunk_end - self.file.tell()
+        if remaining < 8:
+            print(f"  Warning: Ignoring {remaining} trailing byte(s) in {chunk_name} chunk.")
+            return None
+        return read_chunk_header(self.file)
+
+    def _clamp_subchunk_size(self, sub_id, sub_size, chunk_end, parent_name):
+        """
+        Clamps a sub-chunk size to its parent chunk boundary with a warning.
+        """
+        max_size = max(0, chunk_end - self.file.tell())
+        if sub_size > max_size:
+            cid = sub_id.decode("ascii", errors="ignore")
+            print(
+                f"  Warning: {parent_name} sub-chunk \"{cid}\" exceeds boundary "
+                f"({sub_size} > {max_size} bytes); clamping."
+            )
+            return max_size
+        return sub_size
+
+    def _parse_chunks(self, riff_end, info_only=False):
         """
         Parses INFO, sdta, and pdta chunks.
         """
-        while True:
+        while self.file.tell() < riff_end:
             try:
-                chunk_id, chunk_size = read_chunk_header(self.file)
+                header = self._read_chunk_header(riff_end, "RIFF")
+                if header is None:
+                    break
+                chunk_id, chunk_size = header
+                chunk_start = self.file.tell()
+                chunk_end = chunk_start + chunk_size
+                if chunk_end > riff_end:
+                    cid = chunk_id.decode("ascii", errors="ignore")
+                    print(f"  Warning: Chunk \"{cid}\" exceeds RIFF boundary; clamping.")
+                    chunk_end = riff_end
+                    chunk_size = chunk_end - chunk_start
+
                 if chunk_id == b"LIST":
-                    list_type = self.file.read(4)
-                    if list_type == b"INFO":
-                        self._parse_info_list(chunk_size - 4)
-                        if info_only:
-                            return
-                    elif list_type == b"sdta":
-                        self._parse_sdta_list(chunk_size - 4)
-                    elif list_type == b"pdta":
-                        self._parse_pdta_list(chunk_size - 4)
+                    if chunk_size < 4:
+                        print(f"  Warning: Skipping LIST chunk with invalid size ({chunk_size} bytes).")
                     else:
-                        self.file.seek(chunk_size - 4, 1)  # Skip unknown list
-                else:
-                    self.file.seek(chunk_size, 1)  # Skip unknown chunk
+                        list_type = self.file.read(4)
+                        if list_type == b"INFO":
+                            self._parse_info_list(chunk_size - 4)
+                            if info_only:
+                                return
+                        elif list_type == b"sdta":
+                            self._parse_sdta_list(chunk_size - 4)
+                        elif list_type == b"pdta":
+                            self._parse_pdta_list(chunk_size - 4)
+
+                # Advance to the exact end of the chunk
+                self.file.seek(chunk_end)
 
                 # Align to next word
                 if chunk_size % 2:
@@ -137,7 +191,11 @@ class SoundFontParser:
         """
         chunk_end = self.file.tell() + size
         while self.file.tell() < chunk_end:
-            sub_id, sub_size = read_chunk_header(self.file)
+            header = self._read_chunk_header(chunk_end, "INFO")
+            if header is None:
+                break
+            sub_id, sub_size = header
+            sub_size = self._clamp_subchunk_size(sub_id, sub_size, chunk_end, "INFO")
             data = self.file.read(sub_size)
 
             # Handle padding
@@ -183,7 +241,11 @@ class SoundFontParser:
         """
         chunk_end = self.file.tell() + size
         while self.file.tell() < chunk_end:
-            sub_id, sub_size = read_chunk_header(self.file)
+            header = self._read_chunk_header(chunk_end, "sdta")
+            if header is None:
+                break
+            sub_id, sub_size = header
+            sub_size = self._clamp_subchunk_size(sub_id, sub_size, chunk_end, "sdta")
             if sub_id == b"smpl":
                 # 16-bit sample data
                 self.smpl_data = self.file.read(sub_size)
@@ -206,7 +268,11 @@ class SoundFontParser:
         # Read the 9 sub-chunks in order
         hydra_chunks = {"phdr", "pbag", "pmod", "pgen", "inst", "ibag", "imod", "igen", "shdr"}
         while self.file.tell() < chunk_end:
-            sub_id, sub_size = read_chunk_header(self.file)
+            header = self._read_chunk_header(chunk_end, "pdta")
+            if header is None:
+                break
+            sub_id, sub_size = header
+            sub_size = self._clamp_subchunk_size(sub_id, sub_size, chunk_end, "pdta")
             sub_id_str = sub_id.decode("ascii", errors="ignore")
             if sub_id_str in hydra_chunks:
                 # Store data
