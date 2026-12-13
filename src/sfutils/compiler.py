@@ -622,6 +622,9 @@ class SoundFontCompiler(ABC):
         # Create the sm24 sub-chunk only if there is 24-bit data and version supports it
         if any(final_sm24_data_bytes):
             if self.sf_major_version == 2 and self.sf_minor_version >= 4:
+                # Pad sm24 payload to an even byte length
+                if len(final_sm24_data_bytes) % 2 == 1:
+                    final_sm24_data_bytes += b"\x00"
                 sdta_content += make_chunk(b"sm24", final_sm24_data_bytes)
             else:
                 # This case occurs if there is 24-bit data but the target version is < 2.04

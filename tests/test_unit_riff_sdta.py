@@ -71,3 +71,111 @@ def test_sf3_odd_smpl_padded_to_even_cksize(tmp_path):
     shdr = parser.get_sample_headers()[0]
     assert shdr["start"] == 0
     assert shdr["end"] == len(ogg_bytes)
+
+
+def test_sf2_odd_sample_count_sm24_has_even_cksize(tmp_path):
+    """Odd sample counts in 24-bit SF2 produce an even sm24 ckSize and roundtrip losslessly."""
+    import numpy as np
+    import soundfile as sf
+
+    num_samples = 101
+    pcm24 = (np.arange(num_samples, dtype=np.int32) * 257) << 8
+    src_dir = write_sf_project(
+        tmp_path / "src_24",
+        version="2.04",
+        bank_name="Odd24",
+        sample_name="Odd24",
+        start_loop=10,
+        end_loop=90,
+    )
+    sf.write(src_dir / "samples" / "Odd24.flac", pcm24, 44100, subtype="PCM_24")
+
+    out_sf2 = tmp_path / "odd24.sf2"
+    SoundFontCompiler(src_dir, str(out_sf2)).compile()
+
+    sizes = _find_chunk_sizes(out_sf2.read_bytes())
+    expected_samples = num_samples + 46
+    assert sizes[b"smpl"] == expected_samples * 2
+    assert sizes[b"sm24"] == expected_samples + 1
+    assert sizes[b"sm24"] % 2 == 0
+
+    re_dir = tmp_path / "re_24"
+    SoundFontDecompiler(out_sf2, re_dir).decompile()
+    data_out, sr_out = sf.read(re_dir / "samples" / "Odd24.flac", dtype="int32")
+    assert sr_out == 44100
+    assert (data_out == pcm24).all()
+
+
+def test_sf2_sm24_validation_and_stereo_24bit_detection(tmp_path):
+    """sm24 is preserved when size matches even for version < 2.04, ignored on size mismatch, and stereo 24-bit uses OR."""
+    import numpy as np
+    import soundfile as sf
+    from tests.sf_builder import build_sf_bytes, make_sine_pcm16, pack_bag, pack_gen, pack_inst, pack_phdr, pack_shdr
+
+    num_samples = 64
+    pcm = make_sine_pcm16(num_samples)
+    smpl = pcm.tobytes() + b"\x00" * (46 * 2)
+    valid_sm24 = bytes([0x55] * (num_samples + 46))
+
+    # Version 2.01 with matching sm24 size preserves 24-bit data
+    sf_201 = tmp_path / "v201.sf2"
+    sf_201.write_bytes(build_sf_bytes(
+        version=(2, 1),
+        smpl_bytes=smpl,
+        sm24_bytes=valid_sm24,
+        phdr_records=[pack_phdr("P", 0, 0, 0)],
+        pbag_records=[pack_bag(0, 0)],
+        pgen_records=[pack_gen(41, 0, unsigned=True)],
+        inst_records=[pack_inst("I", 0)],
+        ibag_records=[pack_bag(0, 0)],
+        igen_records=[pack_gen(53, 0, unsigned=True)],
+        shdr_records=[pack_shdr("S", 0, num_samples, 0, 0, 44100, 60, 0, 0, 1)],
+    ))
+    out_201 = tmp_path / "out_201"
+    SoundFontDecompiler(sf_201, out_201).decompile()
+    assert sf.info(out_201 / "samples" / "S.flac").subtype == "PCM_24"
+
+    # Mismatched sm24 size ignores sm24
+    sf_bad = tmp_path / "bad_sm24.sf2"
+    sf_bad.write_bytes(build_sf_bytes(
+        version=(2, 4),
+        smpl_bytes=smpl,
+        sm24_bytes=b"\x55" * 10,
+        phdr_records=[pack_phdr("P", 0, 0, 0)],
+        pbag_records=[pack_bag(0, 0)],
+        pgen_records=[pack_gen(41, 0, unsigned=True)],
+        inst_records=[pack_inst("I", 0)],
+        ibag_records=[pack_bag(0, 0)],
+        igen_records=[pack_gen(53, 0, unsigned=True)],
+        shdr_records=[pack_shdr("S", 0, num_samples, 0, 0, 44100, 60, 0, 0, 1)],
+    ))
+    out_bad = tmp_path / "out_bad"
+    SoundFontDecompiler(sf_bad, out_bad).decompile()
+    assert sf.info(out_bad / "samples" / "S.flac").subtype == "PCM_16"
+
+    # Stereo pair with non-zero LSB only on left channel preserves 24-bit output
+    stereo_smpl = smpl + make_sine_pcm16(num_samples, freq=880.0).tobytes() + b"\x00" * (46 * 2)
+    stereo_sm24 = bytes([0x37] * num_samples) + b"\x00" * 46 + b"\x00" * (num_samples + 46)
+    sf_stereo = tmp_path / "stereo24.sf2"
+    sf_stereo.write_bytes(build_sf_bytes(
+        version=(2, 4),
+        smpl_bytes=stereo_smpl,
+        sm24_bytes=stereo_sm24,
+        phdr_records=[pack_phdr("P", 0, 0, 0)],
+        pbag_records=[pack_bag(0, 0)],
+        pgen_records=[pack_gen(41, 0, unsigned=True)],
+        inst_records=[pack_inst("I", 0)],
+        ibag_records=[pack_bag(0, 0), pack_bag(1, 0)],
+        igen_records=[pack_gen(53, 0, unsigned=True), pack_gen(53, 1, unsigned=True)],
+        shdr_records=[
+            pack_shdr("Stereo_L", 0, num_samples, 0, 0, 44100, 60, 0, 1, 4),
+            pack_shdr("Stereo_R", num_samples + 46, num_samples * 2 + 46, 0, 0, 44100, 60, 0, 0, 2),
+        ],
+    ))
+    out_stereo = tmp_path / "out_stereo24"
+    SoundFontDecompiler(sf_stereo, out_stereo).decompile()
+    flac_path = out_stereo / "samples" / "Stereo.flac"
+    assert sf.info(flac_path).subtype == "PCM_24"
+    data, _ = sf.read(flac_path, dtype="int32")
+    assert np.all(((data[:, 0] >> 8) & 0xFF) == 0x37)
+    assert np.all(((data[:, 1] >> 8) & 0xFF) == 0x00)

@@ -266,7 +266,7 @@ class SoundFontDecompiler(ABC):
 
         sample_headers = self.parser.get_sample_headers()
         smpl_data = self.parser.smpl_data
-        sm24_data = self.parser.sm24_data
+        sm24_data = self._get_valid_sm24_data(smpl_data, self.parser.sm24_data)
 
         # Prepare tasks for parallel processing
         tasks = self._prepare_sample_tasks(sample_headers)
@@ -279,6 +279,37 @@ class SoundFontDecompiler(ABC):
             self.sample_id_to_name.update(result)
 
         print(f"  Created: {len(results)} sample files in samples/")
+
+    def _get_valid_sm24_data(self, smpl_data, sm24_data):
+        """
+        Returns sm24_data if its size matches smpl_data, otherwise b"".
+        """
+        if not sm24_data or not smpl_data:
+            return b""
+
+        # Validate sm24 size against half of smpl size
+        half_size = len(smpl_data) // 2
+        even_half_size = half_size + (half_size % 2)
+        if len(sm24_data) not in (half_size, even_half_size):
+            print(
+                f"  Warning: Ignoring sm24 chunk due to size mismatch "
+                f"(sm24={len(sm24_data)}, expected={even_half_size})."
+            )
+            return b""
+
+        # Warn if SoundFont version is below 2.04, but preserve 24-bit data
+        version_str = self.parser.get_version()
+        try:
+            major, minor = map(int, version_str.split(".")[:2])
+        except ValueError:
+            major, minor = 2, 1
+        if (major, minor) < (2, 4):
+            print(
+                f"  Warning: sm24 chunk found in version {version_str}; "
+                "preserving 24-bit data."
+            )
+
+        return sm24_data
 
     def _prepare_sample_tasks(self, sample_headers):
         """
@@ -747,7 +778,7 @@ class _SF2Decompiler(SoundFontDecompiler):
         right_audio_pcm = np.frombuffer(right_audio_data, dtype=np.int16)
 
         # Handle 24-bit LSB data if available
-        is_24bit = any(left_audio_data_24_lsb) and any(right_audio_data_24_lsb)
+        is_24bit = any(left_audio_data_24_lsb) or any(right_audio_data_24_lsb)
         if is_24bit:
             left_audio_pcm_24_lsb = np.frombuffer(left_audio_data_24_lsb, dtype=np.uint8)
             left_audio_pcm = (left_audio_pcm.astype(np.int32) << 16) + (left_audio_pcm_24_lsb.astype(np.int32) << 8)
