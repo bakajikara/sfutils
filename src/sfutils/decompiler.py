@@ -28,21 +28,40 @@ from .parser import SoundFontParser
 from .constants import GENERATOR_NAMES, RECOGNIZED_EXTENSIONS
 
 
-def sanitize_filename(name):
+_WINDOWS_RESERVED_NAMES = frozenset({
+    "CON", "PRN", "AUX", "NUL",
+    *(f"COM{i}" for i in range(1, 10)),
+    *(f"LPT{i}" for i in range(1, 10)),
+})
+
+
+def sanitize_filename(name, default="unnamed"):
     """
-    Replaces characters that are invalid in filenames with underscores.
+    Replaces characters that are invalid in filenames with underscores,
+    strips trailing dots/whitespace, and avoids Windows reserved device names.
 
     Args:
         name: The original filename.
+        default: Fallback name if the sanitized result is empty.
 
     Returns:
         The sanitized filename.
     """
     invalid_chars = "<>:\"/\\|?*"
-    return "".join(
+    sanitized = "".join(
         char if ord(char) >= 32 and char not in invalid_chars else "_"
         for char in name
-    ).strip()
+    ).strip().rstrip(".")
+
+    if not sanitized:
+        return default
+
+    # Avoid Windows reserved device names
+    stem = sanitized.split(".", 1)[0].upper()
+    if stem in _WINDOWS_RESERVED_NAMES:
+        sanitized = f"{sanitized}_"
+
+    return sanitized
 
 
 class SoundFontDecompiler(ABC):
@@ -76,6 +95,7 @@ class SoundFontDecompiler(ABC):
         self.output_dir = Path(output_dir)
         self.parser = SoundFontParser(sf_path)
         self.sample_id_to_name = {}
+        self.inst_id_to_name = {}
         self.split_stereo = split_stereo
 
         # Track existing files in the output directory
@@ -311,6 +331,39 @@ class SoundFontDecompiler(ABC):
 
         return sm24_data
 
+    @staticmethod
+    def _allocate_unique_name(initial_name, used_lower, extra_suffixes=()):
+        """
+        Allocates a case-insensitive unique filename, ensuring neither the base
+        nor any derived suffixed filenames collide with already allocated names.
+        """
+        def _keys(candidate):
+            keys = {candidate.lower()}
+            for suffix in extra_suffixes:
+                keys.add(f"{candidate}{suffix}".lower())
+            return keys
+
+        candidate = initial_name
+        keys = _keys(candidate)
+        if not (keys & used_lower):
+            used_lower.update(keys)
+            return candidate, None
+
+        count = 1
+        while True:
+            candidate = f"{initial_name}_{count}"
+            keys = _keys(candidate)
+            if not (keys & used_lower):
+                used_lower.update(keys)
+                return candidate, initial_name
+            count += 1
+
+    def _will_split_stereo(self, left_h, right_h):
+        """
+        Returns True if the given stereo pair will be exported as separate _L/_R files.
+        """
+        return True
+
     def _prepare_sample_tasks(self, sample_headers):
         """
         Prepares tasks for parallel sample processing.
@@ -318,7 +371,7 @@ class SoundFontDecompiler(ABC):
         """
         tasks = []
         processed = set()
-        basename_counts = {}
+        used_names_lower = set()
 
         for idx, header in enumerate(sample_headers):
             if idx in processed:
@@ -349,16 +402,11 @@ class SoundFontDecompiler(ABC):
                 common_name = self._extract_common_name(left_h["name"], right_h["name"]) or f"sample_{idx}_{linked_idx}"
                 initial_basename = sanitize_filename(common_name)
 
-                # Make basename unique
-                if initial_basename in basename_counts:
-                    count = basename_counts[initial_basename]
-                    basename_counts[initial_basename] += 1
-                    final_basename = f"{initial_basename}_{count}"
-                    original_name = initial_basename
-                else:
-                    basename_counts[initial_basename] = 1
-                    final_basename = initial_basename
-                    original_name = None
+                # Reserve _L/_R suffixed names as well when stereo will be split
+                extra_suffixes = ("_L", "_R") if self._will_split_stereo(left_h, right_h) else ()
+                final_basename, original_name = self._allocate_unique_name(
+                    initial_basename, used_names_lower, extra_suffixes=extra_suffixes
+                )
 
                 tasks.append({
                     "type": "combined_stereo",
@@ -379,15 +427,9 @@ class SoundFontDecompiler(ABC):
                 initial_basename = sanitize_filename(header["name"])
 
                 # Make basename unique
-                if initial_basename in basename_counts:
-                    count = basename_counts[initial_basename]
-                    basename_counts[initial_basename] += 1
-                    final_basename = f"{initial_basename}_{count}"
-                    original_name = initial_basename
-                else:
-                    basename_counts[initial_basename] = 1
-                    final_basename = initial_basename
-                    original_name = None
+                final_basename, original_name = self._allocate_unique_name(
+                    initial_basename, used_names_lower
+                )
 
                 tasks.append({
                     "type": "single_channel",
@@ -552,6 +594,9 @@ class SoundFontDecompiler(ABC):
         instruments_dir.mkdir(exist_ok=True)
         inst_headers = self.parser.get_instrument_headers()
         sample_headers = self.parser.get_sample_headers()
+        used_filenames_lower = set()
+        used_inst_names = set()
+
         for idx, inst in enumerate(inst_headers):
             raw_zones = self.parser.get_instrument_zones(idx)
             translated_zones = []
@@ -563,11 +608,24 @@ class SoundFontDecompiler(ABC):
                     translated_zone["modulators"] = zone["modulators"]
                 translated_zones.append(translated_zone)
 
+            # Deduplicate instrument names so preset references remain unambiguous
+            inst_name = inst["name"]
+            if inst_name in used_inst_names:
+                count = 1
+                while f"{inst_name}_{count}" in used_inst_names:
+                    count += 1
+                renamed = f"{inst_name}_{count}"
+                print(f"    WARNING: Duplicate instrument name \"{inst_name}\" -> renaming to \"{renamed}\"")
+                inst_name = renamed
+            used_inst_names.add(inst_name)
+            self.inst_id_to_name[idx] = inst_name
+
             inst_data = {
-                "name": inst["name"],
+                "name": inst_name,
                 "zones": translated_zones
             }
-            filename = sanitize_filename(inst["name"])
+            initial_filename = sanitize_filename(inst_name)
+            filename, _ = self._allocate_unique_name(initial_filename, used_filenames_lower)
             output_path = self._get_output_path("instruments", filename, ".json")
 
             with open(output_path, "w", encoding="utf-8") as f:
@@ -584,6 +642,8 @@ class SoundFontDecompiler(ABC):
         presets_dir.mkdir(exist_ok=True)
         preset_headers = self.parser.get_preset_headers()
         inst_headers = self.parser.get_instrument_headers()
+        used_filenames_lower = set()
+
         for idx, preset in enumerate(preset_headers):
             raw_zones = self.parser.get_preset_zones(idx)
             translated_zones = []
@@ -604,7 +664,11 @@ class SoundFontDecompiler(ABC):
                 "morphology": preset["morphology"],
                 "zones": translated_zones
             }
-            filename = f"{preset["bank"]:03d}-{preset["preset"]:03d}_{sanitize_filename(preset["name"])}"
+            sanitized_name = sanitize_filename(preset["name"], default="")
+            initial_filename = f"{preset["bank"]:03d}-{preset["preset"]:03d}_{sanitized_name}"
+            filename, dup_orig = self._allocate_unique_name(initial_filename, used_filenames_lower)
+            if dup_orig:
+                print(f"    WARNING: Duplicate preset filename \"{dup_orig}\" -> saving as \"{filename}\"")
             output_path = self._get_output_path("presets", filename, ".json")
 
             with open(output_path, "w", encoding="utf-8") as f:
@@ -689,8 +753,11 @@ class SoundFontDecompiler(ABC):
 
             # Special handling
             if oper == 41:  # instrument
-                # Use instrument name if index is valid
-                generators[gen_name] = inst_headers[amount]["name"] if 0 <= amount < len(inst_headers) else amount
+                # Use deduplicated instrument name if index is valid
+                if 0 <= amount < len(inst_headers):
+                    generators[gen_name] = self.inst_id_to_name.get(amount, inst_headers[amount]["name"])
+                else:
+                    generators[gen_name] = amount
                 # Ignore generators following instrument
                 if gen_idx + 1 < len(gen_records):
                     print("  Warning: Ignoring generator(s) appearing after instrument in preset zone.")
@@ -705,17 +772,29 @@ class SoundFontDecompiler(ABC):
 
     def _extract_common_name(self, left_name, right_name):
         """
-        Extracts a common name from left and right sample names.
+        Extracts a common name from left and right sample names, preserving both
+        common prefix and common suffix.
         """
-        # Find common part (longest common prefix)
-        common = ""
-        for i, (lc, rc) in enumerate(zip(left_name, right_name)):
-            if lc == rc:
-                common += lc
-            else:
-                break
-        # Remove trailing symbols
-        return common.rstrip("_-( ") or left_name
+        # Find longest common prefix
+        prefix_len = 0
+        min_len = min(len(left_name), len(right_name))
+        while prefix_len < min_len and left_name[prefix_len] == right_name[prefix_len]:
+            prefix_len += 1
+
+        # Find longest common suffix from remaining non-overlapping tail
+        suffix_len = 0
+        rem_left = left_name[prefix_len:]
+        rem_right = right_name[prefix_len:]
+        rem_min = min(len(rem_left), len(rem_right))
+        while suffix_len < rem_min and rem_left[-(suffix_len + 1)] == rem_right[-(suffix_len + 1)]:
+            suffix_len += 1
+
+        prefix = left_name[:prefix_len].rstrip("_-( ")
+        suffix = rem_left[-suffix_len:].lstrip("_- )") if suffix_len > 0 else ""
+
+        if prefix and suffix:
+            return f"{prefix}_{suffix}"
+        return prefix or suffix or left_name
 
 
 class _SF2Decompiler(SoundFontDecompiler):
@@ -728,6 +807,9 @@ class _SF2Decompiler(SoundFontDecompiler):
         Returns the audio file extension for SF2 format.
         """
         return ".flac"
+
+    def _will_split_stereo(self, left_h, right_h):
+        return self.split_stereo or not self._can_combine_stereo_pair(left_h, right_h)
 
     @staticmethod
     def _normalize_relative_loops(header):

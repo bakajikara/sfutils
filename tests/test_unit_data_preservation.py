@@ -59,3 +59,66 @@ def test_stereo_pair_with_differing_lr_metadata_auto_splits_losslessly(tmp_path)
     assert left_s["correction"] == -2 and right_s["correction"] == 5
     assert (left_s["start_loop"] - left_s["start"], left_s["end_loop"] - left_s["start"]) == (10, 70)
     assert (right_s["start_loop"] - right_s["start"], right_s["end_loop"] - right_s["start"]) == (20, 90)
+
+
+def test_sample_instrument_preset_collision_avoidance_and_roundtrip(tmp_path):
+    """Duplicate names, case collisions, split stereo collisions, and reserved names do not overwrite."""
+    from sfutils.decompiler import sanitize_filename
+
+    assert sanitize_filename("CON") == "CON_"
+    assert sanitize_filename("aux.txt") == "aux.txt_"
+    assert sanitize_filename("Piano...") == "Piano"
+    assert sanitize_filename("   ") == "unnamed"
+
+    pcm = make_sine_pcm16(64)
+    pad = b"\x00" * (46 * 2)
+    stride = 64 + 46
+    smpl = (pcm.tobytes() + pad) * 7
+    shdrs = [
+        pack_shdr("Piano_L_C4", 0 * stride, 0 * stride + 64, 0, 0, 44100, 60, 0, 1, 4),
+        pack_shdr("Piano_R_C4", 1 * stride, 1 * stride + 64, 0, 0, 44100, 60, 0, 0, 2),
+        pack_shdr("Piano_C4_L", 2 * stride, 2 * stride + 64, 0, 0, 44100, 60, 0, 0, 1),
+        pack_shdr("Dup", 3 * stride, 3 * stride + 64, 0, 0, 44100, 60, 0, 0, 1),
+        pack_shdr("Dup", 4 * stride, 4 * stride + 64, 0, 0, 44100, 60, 0, 0, 1),
+        pack_shdr("Dup_1", 5 * stride, 5 * stride + 64, 0, 0, 44100, 60, 0, 0, 1),
+        pack_shdr("dup", 6 * stride, 6 * stride + 64, 0, 0, 44100, 60, 0, 0, 1),
+    ]
+
+    sf_in = tmp_path / "collisions.sf2"
+    sf_in.write_bytes(build_sf_bytes(
+        smpl_bytes=smpl,
+        phdr_records=[
+            pack_phdr("P", preset=0, bank=0, bag_ndx=0),
+            pack_phdr("P", preset=0, bank=0, bag_ndx=1),
+        ],
+        pbag_records=[pack_bag(0, 0), pack_bag(1, 0)],
+        pgen_records=[pack_gen(41, 0, unsigned=True), pack_gen(41, 1, unsigned=True)],
+        inst_records=[
+            pack_inst("Inst", bag_ndx=0),
+            pack_inst("Inst", bag_ndx=2),
+        ],
+        ibag_records=[pack_bag(0, 0), pack_bag(1, 0), pack_bag(2, 0)],
+        igen_records=[
+            pack_gen(53, 0, unsigned=True),
+            pack_gen(53, 1, unsigned=True),
+            pack_gen(53, 2, unsigned=True),
+        ],
+        shdr_records=shdrs,
+    ))
+
+    out_dir = tmp_path / "decompiled"
+    SoundFontDecompiler(sf_in, out_dir, split_stereo=True).decompile()
+
+    assert len(list((out_dir / "samples").glob("*.json"))) == 7
+    assert len(list((out_dir / "instruments").glob("*.json"))) == 2
+    assert len(list((out_dir / "presets").glob("*.json"))) == 2
+    assert (out_dir / "samples" / "Piano_C4_L.json").exists()
+    assert (out_dir / "samples" / "Piano_C4_R.json").exists()
+
+    rebuilt = tmp_path / "rebuilt.sf2"
+    SoundFontCompiler(out_dir, str(rebuilt)).compile()
+    p2 = SoundFontParser(rebuilt)
+    p2.parse()
+    assert len(p2.get_sample_headers()) == 7
+    assert len(p2.get_instrument_headers()) == 2
+    assert len(p2.get_preset_headers()) == 2
