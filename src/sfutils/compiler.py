@@ -591,6 +591,19 @@ class SoundFontCompiler(ABC):
             f.seek(riff_size_pos)
             f.write(struct.pack("<I", riff_size))
 
+    @staticmethod
+    def _make_info_zstr(chunk_id, text, max_bytes=256):
+        """
+        Creates a ZSTR for an INFO sub-chunk and validates its maximum byte length.
+        """
+        zstr = make_zstr(text)
+        if len(zstr) > max_bytes:
+            cid = chunk_id.decode("ascii", errors="ignore")
+            raise ValueError(
+                f"INFO sub-chunk \"{cid}\" exceeds max length ({len(zstr)} > {max_bytes} bytes)"
+            )
+        return zstr
+
     def _build_info_chunk(self):
         """
         Builds the INFO-list chunk.
@@ -603,11 +616,21 @@ class SoundFontCompiler(ABC):
 
         # Sound engine (required, second)
         sound_engine = self.bank_info.get("sound_engine", "EMU8000")
-        data += make_chunk(b"isng", make_zstr(sound_engine))
+        data += make_chunk(b"isng", self._make_info_zstr(b"isng", sound_engine))
 
         # Bank name (required, third)
         bank_name = self.bank_info.get("bank_name", "Untitled")
-        data += make_chunk(b"INAM", make_zstr(bank_name))
+        data += make_chunk(b"INAM", self._make_info_zstr(b"INAM", bank_name))
+
+        # Optional ROM name and version
+        rom_name = self.bank_info.get("rom_name", self.bank_info.get("irom"))
+        if rom_name is not None:
+            data += make_chunk(b"irom", self._make_info_zstr(b"irom", rom_name))
+
+        rom_version = self.bank_info.get("rom_version", self.bank_info.get("iver"))
+        if rom_version is not None:
+            rom_major, rom_minor = map(int, str(rom_version).split(".")[:2])
+            data += make_chunk(b"iver", struct.pack("<HH", rom_major, rom_minor))
 
         # Output in SoundFont spec order (same as original files)
         info_order = ["creation_date", "engineer", "product", "copyright", "comment", "software"]
@@ -622,7 +645,21 @@ class SoundFontCompiler(ABC):
 
         for key in info_order:
             if key in self.bank_info:
-                data += make_chunk(info_map[key], make_zstr(self.bank_info[key]))
+                cid = info_map[key]
+                max_bytes = 65536 if cid == b"ICMT" else 256
+                data += make_chunk(cid, self._make_info_zstr(cid, self.bank_info[key], max_bytes=max_bytes))
+
+        # Preserve additional 4-char INFO sub-chunks
+        known_keys = {
+            "version", "sound_engine", "bank_name", "rom_name", "rom_version", "irom", "iver",
+            *info_order,
+        }
+        for key, value in self.bank_info.items():
+            if key in known_keys:
+                continue
+            if len(key) == 4 and key.isascii() and isinstance(value, str):
+                cid = key.encode("ascii")
+                data += make_chunk(cid, self._make_info_zstr(cid, value))
 
         # Wrap as a LIST chunk
         return make_list_chunk(b"INFO", data)
