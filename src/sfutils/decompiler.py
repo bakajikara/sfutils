@@ -440,6 +440,7 @@ class SoundFontDecompiler(ABC):
                 except Exception as e:
                     task = future_to_task[future]
                     print(f"\n  ERROR processing sample {task.get("idx", "unknown")}: {e}")
+                    raise
 
             # Print newline after progress is complete
             print()

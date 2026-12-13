@@ -309,6 +309,7 @@ class SoundFontCompiler(ABC):
                 except Exception as e:
                     idx = future_to_index[future]
                     print(f"\n  ERROR loading {json_files[idx]}: {e}")
+                    raise
 
             print()  # Newline after progress
 
@@ -479,6 +480,7 @@ class SoundFontCompiler(ABC):
                 except Exception as e:
                     idx = future_to_index[future]
                     print(f"  ERROR loading {json_files[idx]}: {e}")
+                    raise
 
             # Sort by original index to preserve order
             results_with_index.sort(key=lambda x: x[0])
@@ -515,6 +517,7 @@ class SoundFontCompiler(ABC):
                 except Exception as e:
                     idx = future_to_index[future]
                     print(f"  ERROR loading {json_files[idx]}: {e}")
+                    raise
 
             # Sort by original index to preserve order
             results_with_index.sort(key=lambda x: x[0])
