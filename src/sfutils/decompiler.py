@@ -729,6 +729,39 @@ class _SF2Decompiler(SoundFontDecompiler):
         """
         return ".flac"
 
+    @staticmethod
+    def _normalize_relative_loops(header):
+        """
+        Computes normalized relative loop points, resetting invalid values to 0.
+        """
+        sample_length = header["end"] - header["start"]
+        rel_start = header["start_loop"] - header["start"]
+        rel_end = header["end_loop"] - header["start"]
+        if rel_start < 0 or rel_start > sample_length:
+            rel_start = 0
+        if rel_end < 0 or rel_end > sample_length:
+            rel_end = 0
+        if rel_start > rel_end:
+            rel_start = 0
+            rel_end = 0
+        return (rel_start, rel_end)
+
+    @classmethod
+    def _can_combine_stereo_pair(cls, left_h, right_h):
+        """
+        Checks whether left and right stereo headers share identical length and metadata
+        so they can be losslessly combined into a single stereo file.
+        """
+        left_len = left_h["end"] - left_h["start"]
+        right_len = right_h["end"] - right_h["start"]
+        return (
+            left_len == right_len
+            and left_h["sample_rate"] == right_h["sample_rate"]
+            and cls._normalize_relative_loops(left_h) == cls._normalize_relative_loops(right_h)
+            and left_h["original_key"] == right_h["original_key"]
+            and left_h["correction"] == right_h["correction"]
+        )
+
     def _process_combined_stereo_task(self, task, smpl_data, sm24_data):
         """
         Processes a combined stereo sample task.
@@ -737,7 +770,15 @@ class _SF2Decompiler(SoundFontDecompiler):
 
         left_h, right_h, left_idx, right_idx = self._get_left_right_pair(task)
 
-        if self.split_stereo:
+        should_split = self.split_stereo
+        if not should_split and not self._can_combine_stereo_pair(left_h, right_h):
+            print(
+                f"  Warning: Stereo pair \"{basename}\" has differing L/R metadata or length; "
+                "falling back to split L/R files to preserve data."
+            )
+            should_split = True
+
+        if should_split:
             # Split stereo into separate files
             left_result = self._write_single_channel_sample(left_idx, left_h, basename, smpl_data, sm24_data)
             right_result = self._write_single_channel_sample(right_idx, right_h, basename, smpl_data, sm24_data)
