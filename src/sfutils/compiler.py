@@ -612,6 +612,10 @@ class SoundFontCompiler(ABC):
 
         sdta_content = b""
 
+        # Pad smpl payload to an even byte length
+        if len(final_smpl_data_bytes) % 2 == 1:
+            final_smpl_data_bytes += b"\x00"
+
         # Create the smpl sub-chunk
         sdta_content += make_chunk(b"smpl", final_smpl_data_bytes)
 
