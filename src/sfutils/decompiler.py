@@ -25,7 +25,7 @@ import numpy as np
 import soundfile as sf
 
 from .parser import SoundFontParser
-from .constants import GENERATOR_NAMES, RECOGNIZED_EXTENSIONS
+from .constants import GENERATOR_NAMES, RECOGNIZED_EXTENSIONS, SF_SAMPLETYPE_ROM
 
 
 _WINDOWS_RESERVED_NAMES = frozenset({
@@ -378,7 +378,8 @@ class SoundFontDecompiler(ABC):
                 continue
 
             # sample_type: 1=mono, 2=right, 4=left, 8=linked, 0x8000+N=ROM
-            is_stereo = header["sample_type"] & 6
+            is_rom = bool(header["sample_type"] & SF_SAMPLETYPE_ROM)
+            is_stereo = (header["sample_type"] & 6) and not is_rom
             is_pair_valid = False
 
             if is_stereo:
@@ -388,8 +389,9 @@ class SoundFontDecompiler(ABC):
 
                     is_mutual_link = (linked_header["sample_link"] == idx)
                     is_correct_types = ((header["sample_type"] & 6) + (linked_header["sample_type"] & 6) == 6)
+                    is_same_rom = not (linked_header["sample_type"] & SF_SAMPLETYPE_ROM)
 
-                    if is_mutual_link and is_correct_types:
+                    if is_mutual_link and is_correct_types and is_same_rom:
                         is_pair_valid = True
 
             if is_pair_valid:
@@ -534,33 +536,65 @@ class SoundFontDecompiler(ABC):
 
     def _write_single_channel_sample(self, idx, header, basename, smpl_data, sm24_data, is_broken_pair=False):
         """
-        Processes a mono sample, or a single channel from a stereo pair.
+        Processes a mono sample, ROM sample, linked sample, or a single channel from a stereo pair.
         """
+        is_rom = bool(header["sample_type"] & SF_SAMPLETYPE_ROM)
+        base_type = header["sample_type"] & 0x000F
         output_name = basename
         sample_type = "mono"
-        # Check if it's part of a stereo pair
-        if header["sample_type"] & 4:
+        extra_metadata = {}
+
+        if base_type == 4:
             sample_type = "stereo_left"
-            if not is_broken_pair:
+            if not is_broken_pair and not is_rom:
                 output_name = f"{basename}_L"
-        elif header["sample_type"] & 2:
+        elif base_type == 2:
             sample_type = "stereo_right"
-            if not is_broken_pair:
+            if not is_broken_pair and not is_rom:
                 output_name = f"{basename}_R"
+        elif base_type == 8:
+            sample_type = "linked"
+            extra_metadata["sample_link"] = header["sample_link"]
+
+        if is_broken_pair:
+            extra_metadata["linked"] = False
+
+        json_path = self._get_output_path("samples", output_name, ".json")
+
+        if is_rom:
+            # ROM samples do not store audio in smpl; preserve raw ROM offsets and rate in metadata
+            extra_metadata["is_rom"] = True
+            extra_metadata["start"] = header["start"]
+            extra_metadata["end"] = header["end"]
+            extra_metadata["sample_rate"] = header["sample_rate"]
+            if base_type in (2, 4, 8):
+                extra_metadata["sample_link"] = header["sample_link"]
+            metadata = {
+                "sample_name": basename,
+                "sample_type": sample_type,
+                "start_loop": header["start_loop"],
+                "end_loop": header["end_loop"],
+                "original_key": header["original_key"],
+                "correction": header["correction"],
+                **extra_metadata,
+            }
+            with open(json_path, "w", encoding="utf-8") as f:
+                json.dump(metadata, f, indent=2, ensure_ascii=False)
+            self._record_written_file(json_path)
+            return {idx: basename}
 
         # Get appropriate extension for this format
         extension = self._get_audio_extension()
 
         # Get output path (may be existing file location)
         audio_path = self._get_output_path("samples", output_name, extension)
-        json_path = self._get_output_path("samples", output_name, ".json")
 
         # Write audio data
         self._write_single_channel_audio_data(audio_path, header, smpl_data, sm24_data)
         self._record_written_file(audio_path)
 
         # Save metadata to JSON (as relative positions)
-        self._write_sample_metadata(json_path, basename, sample_type, header)
+        self._write_sample_metadata(json_path, basename, sample_type, header, extra_metadata=extra_metadata)
         self._record_written_file(json_path)
 
         return {idx: basename}
@@ -580,7 +614,7 @@ class SoundFontDecompiler(ABC):
         pass
 
     @abstractmethod
-    def _write_sample_metadata(self, path, sample_name, sample_type, header):
+    def _write_sample_metadata(self, path, sample_name, sample_type, header, extra_metadata=None):
         """
         Writes sample metadata to a JSON file.
         """
@@ -942,7 +976,7 @@ class _SF2Decompiler(SoundFontDecompiler):
         # Write stereo FLAC file
         sf.write(output_path, stereo_pcm, left_header["sample_rate"], subtype="PCM_24" if is_24bit else "PCM_16")
 
-    def _write_sample_metadata(self, path, sample_name, sample_type, header):
+    def _write_sample_metadata(self, path, sample_name, sample_type, header, extra_metadata=None):
         """
         Writes sample metadata to a JSON file.
         Note: start/end are omitted as they will be calculated during compilation.
@@ -973,6 +1007,8 @@ class _SF2Decompiler(SoundFontDecompiler):
             "original_key": header["original_key"],
             "correction": header["correction"]
         }
+        if extra_metadata:
+            metadata.update(extra_metadata)
 
         with open(path, "w", encoding="utf-8") as f:
             json.dump(metadata, f, indent=2, ensure_ascii=False)
@@ -1017,7 +1053,7 @@ class _SF3Decompiler(SoundFontDecompiler):
         with open(output_path, "wb") as f:
             f.write(ogg_data)
 
-    def _write_sample_metadata(self, path, sample_name, sample_type, header):
+    def _write_sample_metadata(self, path, sample_name, sample_type, header, extra_metadata=None):
         """
         Writes sample metadata to a JSON file.
         For SF3, loop positions are stored as relative offsets.
@@ -1030,6 +1066,8 @@ class _SF3Decompiler(SoundFontDecompiler):
             "original_key": header["original_key"],
             "correction": header["correction"]
         }
+        if extra_metadata:
+            metadata.update(extra_metadata)
 
         with open(path, "w", encoding="utf-8") as f:
             json.dump(metadata, f, indent=2, ensure_ascii=False)

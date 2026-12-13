@@ -86,9 +86,9 @@ UNSIGNED_GENERATOR_IDS = {41, 53, 54}  # instrument, sampleID, sampleModes
 PRESET_ILLEGAL_GENERATOR_IDS = {0, 1, 2, 3, 4, 12, 45, 46, 47, 50, 53, 54, 57, 58}
 INSTRUMENT_ILLEGAL_GENERATOR_IDS = {41}
 
-# SF3 additional flags
-# Indicates Ogg Vorbis compression (SF3 extension)
-SF_SAMPLETYPE_VORBIS = 0x0010
+# SF2 / SF3 sample_type flags
+SF_SAMPLETYPE_VORBIS = 0x0010  # Ogg Vorbis compression
+SF_SAMPLETYPE_ROM = 0x8000     # ROM sample
 
 # File format constants
 # Supported audio and metadata file extensions

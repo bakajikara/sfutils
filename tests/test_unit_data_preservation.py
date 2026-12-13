@@ -122,3 +122,69 @@ def test_sample_instrument_preset_collision_avoidance_and_roundtrip(tmp_path):
     assert len(p2.get_sample_headers()) == 7
     assert len(p2.get_instrument_headers()) == 2
     assert len(p2.get_preset_headers()) == 2
+
+
+def test_broken_stereo_rom_and_linked_samples_roundtrip(tmp_path):
+    """Broken stereo halves, ROM samples, and linkedSample roundtrip accurately."""
+    import json
+    import struct
+    from sfutils.riff import make_zstr
+
+    pcm = make_sine_pcm16(64)
+    pad = b"\x00" * (46 * 2)
+    stride = 64 + 46
+    smpl = (pcm.tobytes() + pad) * 2
+
+    sf_in = tmp_path / "special_types.sf2"
+    sf_in.write_bytes(build_sf_bytes(
+        extra_info_chunks=[
+            (b"irom", make_zstr("1MGM")),
+            (b"iver", struct.pack("<HH", 1, 0)),
+        ],
+        smpl_bytes=smpl,
+        phdr_records=[pack_phdr("P", 0, 0, 0)],
+        pbag_records=[pack_bag(0, 0)],
+        pgen_records=[pack_gen(41, 0, unsigned=True)],
+        inst_records=[pack_inst("I", 0)],
+        ibag_records=[pack_bag(0, 0), pack_bag(1, 0), pack_bag(2, 0)],
+        igen_records=[
+            pack_gen(53, 0, unsigned=True),
+            pack_gen(53, 1, unsigned=True),
+            pack_gen(53, 2, unsigned=True),
+        ],
+        shdr_records=[
+            pack_shdr("BrokenHalf", 0, 64, 0, 0, 44100, 60, 0, 99, 4),
+            pack_shdr("LinkedSmp", stride, stride + 64, 0, 0, 44100, 60, 0, 0, 8),
+            pack_shdr("RomPiano", 100000, 105000, 101000, 104000, 22050, 60, 0, 0, 0x8001),
+        ],
+    ))
+
+    out_dir = tmp_path / "decompiled"
+    SoundFontDecompiler(sf_in, out_dir).decompile()
+
+    broken_json = json.loads((out_dir / "samples" / "BrokenHalf.json").read_text(encoding="utf-8"))
+    assert broken_json["sample_type"] == "stereo_left"
+    assert broken_json["linked"] is False
+
+    linked_json = json.loads((out_dir / "samples" / "LinkedSmp.json").read_text(encoding="utf-8"))
+    assert linked_json["sample_type"] == "linked"
+    assert linked_json["sample_link"] == 0
+
+    rom_json = json.loads((out_dir / "samples" / "RomPiano.json").read_text(encoding="utf-8"))
+    assert rom_json["is_rom"] is True
+    assert rom_json["start"] == 100000 and rom_json["end"] == 105000
+    assert not (out_dir / "samples" / "RomPiano.flac").exists()
+
+    rebuilt = tmp_path / "rebuilt.sf2"
+    SoundFontCompiler(out_dir, str(rebuilt)).compile()
+    p2 = SoundFontParser(rebuilt)
+    p2.parse()
+    by_name = {s["name"]: s for s in p2.get_sample_headers()}
+
+    assert "BrokenHalf" in by_name
+    assert by_name["BrokenHalf"]["sample_type"] == 4
+    assert by_name["LinkedSmp"]["sample_type"] == 8
+    assert by_name["RomPiano"]["sample_type"] == 0x8001
+    assert by_name["RomPiano"]["start"] == 100000 and by_name["RomPiano"]["end"] == 105000
+    assert by_name["RomPiano"]["start_loop"] == 101000 and by_name["RomPiano"]["end_loop"] == 104000
+    assert by_name["RomPiano"]["sample_rate"] == 22050

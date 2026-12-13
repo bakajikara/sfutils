@@ -29,6 +29,7 @@ from .constants import (
     GENERATOR_IDS,
     INSTRUMENT_ILLEGAL_GENERATOR_IDS,
     PRESET_ILLEGAL_GENERATOR_IDS,
+    SF_SAMPLETYPE_ROM,
     SF_SAMPLETYPE_VORBIS,
     UNSIGNED_GENERATOR_IDS,
 )
@@ -349,6 +350,10 @@ class SoundFontCompiler(ABC):
         with open(json_path, "r", encoding="utf-8") as f:
             metadata = json.load(f)
 
+        # ROM samples do not require an audio file on disk
+        if metadata.get("is_rom"):
+            return [self._create_single_channel_entry(metadata, None)]
+
         # Find the corresponding audio file path
         audio_path = None
         for ext in AUDIO_EXTENSIONS:
@@ -414,10 +419,12 @@ class SoundFontCompiler(ABC):
 
     def _create_single_channel_entry(self, metadata, audio_path):
         """
-        Creates a mono sample entry, or an entry for one channel of a split stereo pair.
-        Note: start/end will be calculated dynamically during compilation.
+        Creates a mono, ROM, linked, or single-channel stereo sample entry.
+        Note: start/end will be calculated dynamically during compilation (except ROM samples).
         """
         sample_type = metadata.get("sample_type", "mono")
+        is_rom = bool(metadata.get("is_rom", False))
+        is_linked = bool(metadata.get("linked", True))
 
         entry = {
             "sample_name": metadata["sample_name"],
@@ -425,23 +432,36 @@ class SoundFontCompiler(ABC):
             "end_loop": metadata.get("end_loop", 0),
             "original_key": metadata.get("original_key", 60),
             "correction": metadata.get("correction", 0),
-            "sample_link": 0,  # Will be set later by _fix_stereo_links
+            "sample_link": metadata.get("sample_link", 0),  # Updated by _fix_stereo_links for stereo pairs
             "_audio_path": audio_path,
+            "_is_rom": is_rom,
         }
 
         # Set sample_type and channel info
         if sample_type == "stereo_left":
             entry["sample_type"] = 4
             entry["_channel"] = "left"
-            entry["_is_stereo"] = True
+            entry["_is_stereo"] = is_linked and not is_rom
         elif sample_type == "stereo_right":
             entry["sample_type"] = 2
             entry["_channel"] = "right"
-            entry["_is_stereo"] = True
+            entry["_is_stereo"] = is_linked and not is_rom
+        elif sample_type == "linked":
+            entry["sample_type"] = 8
+            entry["_channel"] = None
+            entry["_is_stereo"] = False
         else:  # "mono"
             entry["sample_type"] = 1
             entry["_channel"] = None
             entry["_is_stereo"] = False
+
+        if is_rom:
+            entry["sample_type"] |= SF_SAMPLETYPE_ROM
+            entry["_absolute_start"] = metadata.get("start", 0)
+            entry["_absolute_end"] = metadata.get("end", 0)
+            entry["_absolute_start_loop"] = metadata.get("start_loop", 0)
+            entry["_absolute_end_loop"] = metadata.get("end_loop", 0)
+            entry["_sample_rate"] = metadata.get("sample_rate", 44100)
 
         return entry
 
@@ -730,7 +750,7 @@ class SoundFontCompiler(ABC):
         audio_cache = [None] * total_samples
 
         with ThreadPoolExecutor() as executor:
-            # Submit all tasks and map futures to their index
+            # Submit all non-ROM sample tasks and map futures to their index
             future_to_index = {
                 executor.submit(
                     self._read_audio_data,
@@ -738,9 +758,11 @@ class SoundFontCompiler(ABC):
                     sample.get("_channel")
                 ): idx
                 for idx, sample in enumerate(self.samples)
+                if not sample.get("_is_rom")
             }
 
             # Collect results with their original indices
+            total_tasks = len(future_to_index)
             for completed, future in enumerate(as_completed(future_to_index), 1):
                 try:
                     result = future.result()
@@ -748,8 +770,8 @@ class SoundFontCompiler(ABC):
                     audio_cache[idx] = result
 
                     # Show progress inline
-                    progress = (completed / total_samples) * 100
-                    print(f"    Encoding: {completed}/{total_samples} ({progress:.1f}%)", end="\r")
+                    progress = (completed / total_tasks) * 100
+                    print(f"    Encoding: {completed}/{total_tasks} ({progress:.1f}%)", end="\r")
                 except Exception as e:
                     idx = future_to_index[future]
                     sample_name = self.samples[idx].get("sample_name", "unknown")
@@ -778,6 +800,9 @@ class SoundFontCompiler(ABC):
 
         print(f"  Building sample data buffers...")
         for idx, sample in enumerate(self.samples):
+            if sample.get("_is_rom"):
+                continue
+
             smpl_data, sm24_data, sample_rate, num_samples = audio_cache[idx]
 
             sample["_sample_rate"] = sample_rate
@@ -1260,9 +1285,9 @@ class _SF3Compiler(SoundFontCompiler):
 
         sample_rate = sample.get("_sample_rate", 44100)
 
-        # SF3: Add Vorbis compression flag to sample type
+        # SF3: Add Vorbis compression flag to non-ROM sample types
         base_sample_type = sample["sample_type"]
-        sample_type = base_sample_type | SF_SAMPLETYPE_VORBIS
+        sample_type = base_sample_type if sample.get("_is_rom") else (base_sample_type | SF_SAMPLETYPE_VORBIS)
 
         return struct.pack(
             "<20sIIIIIBbHH",
