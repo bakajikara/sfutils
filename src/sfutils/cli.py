@@ -77,7 +77,11 @@ def main(argv=None):
                 major_version = int(version.split(".")[0])
                 ext = ".sf3" if major_version >= 3 else ".sf2"
 
-                out = inp.with_suffix(ext)
+                if inp.name not in ("", ".."):
+                    out = inp.parent / f"{inp.name}{ext}"
+                else:
+                    resolved = inp.resolve()
+                    out = resolved.parent / f"{resolved.name}{ext}"
 
             # Warn if output file exists (unless --force is used)
             if out.exists() and not args.force:
