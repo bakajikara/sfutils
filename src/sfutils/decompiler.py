@@ -25,7 +25,7 @@ import numpy as np
 import soundfile as sf
 
 from .parser import SoundFontParser
-from .constants import GENERATOR_NAMES, RECOGNIZED_EXTENSIONS, SF_SAMPLETYPE_ROM
+from .constants import GENERATOR_NAMES, RECOGNIZED_EXTENSIONS, SF_SAMPLETYPE_ROM, SF_SAMPLETYPE_VORBIS
 
 
 _WINDOWS_RESERVED_NAMES = frozenset({
@@ -583,8 +583,8 @@ class SoundFontDecompiler(ABC):
             self._record_written_file(json_path)
             return {idx: basename}
 
-        # Get appropriate extension for this format
-        extension = self._get_audio_extension()
+        # Get appropriate extension for this format and sample type
+        extension = self._get_audio_extension(header)
 
         # Get output path (may be existing file location)
         audio_path = self._get_output_path("samples", output_name, extension)
@@ -600,7 +600,7 @@ class SoundFontDecompiler(ABC):
         return {idx: basename}
 
     @abstractmethod
-    def _get_audio_extension(self):
+    def _get_audio_extension(self, header=None):
         """
         Returns the audio file extension for this format.
         """
@@ -836,7 +836,7 @@ class _SF2Decompiler(SoundFontDecompiler):
     Decompiler for SF2 files (PCM audio).
     """
 
-    def _get_audio_extension(self):
+    def _get_audio_extension(self, header=None):
         """
         Returns the audio file extension for SF2 format.
         """
@@ -1016,13 +1016,15 @@ class _SF2Decompiler(SoundFontDecompiler):
 
 class _SF3Decompiler(SoundFontDecompiler):
     """
-    Decompiler for SF3 files (Ogg Vorbis audio).
+    Decompiler for SF3 files.
     """
 
-    def _get_audio_extension(self):
+    def _get_audio_extension(self, header=None):
         """
-        Returns the audio file extension for SF3 format.
+        Returns ".ogg" for Vorbis-compressed samples and ".flac" for uncompressed PCM samples.
         """
+        if header is not None and not (header["sample_type"] & SF_SAMPLETYPE_VORBIS):
+            return ".flac"
         return ".ogg"
 
     def _process_combined_stereo_task(self, task, smpl_data, sm24_data):
@@ -1045,24 +1047,36 @@ class _SF3Decompiler(SoundFontDecompiler):
 
     def _write_single_channel_audio_data(self, output_path, header, smpl_data, sm24_data):
         """
-        Writes the audio data for a single channel to an Ogg Vorbis file.
+        Writes a single channel sample to Ogg Vorbis or 16-bit FLAC.
         """
-        ogg_data = smpl_data[header["start"]:header["end"]]
-
-        # Write raw Ogg Vorbis bytes without re-encoding
-        with open(output_path, "wb") as f:
-            f.write(ogg_data)
+        if header["sample_type"] & SF_SAMPLETYPE_VORBIS:
+            ogg_data = smpl_data[header["start"]:header["end"]]
+            # Write raw Ogg Vorbis bytes without re-encoding
+            with open(output_path, "wb") as f:
+                f.write(ogg_data)
+        else:
+            # Uncompressed 16-bit PCM sample embedded in an SF3 file
+            audio_data = smpl_data[header["start"] * 2:header["end"] * 2]
+            audio_pcm = np.frombuffer(audio_data, dtype=np.int16)
+            sf.write(output_path, audio_pcm, header["sample_rate"], subtype="PCM_16")
 
     def _write_sample_metadata(self, path, sample_name, sample_type, header, extra_metadata=None):
         """
         Writes sample metadata to a JSON file.
-        For SF3, loop positions are stored as relative offsets.
+        For Vorbis-compressed SF3 samples, loop positions are already relative;
+        for uncompressed PCM samples in SF3, convert from absolute offsets.
         """
+        if header["sample_type"] & SF_SAMPLETYPE_VORBIS:
+            start_loop = header["start_loop"]
+            end_loop = header["end_loop"]
+        else:
+            start_loop, end_loop = _SF2Decompiler._normalize_relative_loops(header)
+
         metadata = {
             "sample_name": sample_name,
             "sample_type": sample_type,
-            "start_loop": header["start_loop"],
-            "end_loop": header["end_loop"],
+            "start_loop": start_loop,
+            "end_loop": end_loop,
             "original_key": header["original_key"],
             "correction": header["correction"]
         }

@@ -1,9 +1,66 @@
 """
-Unit tests for SF3 compilation.
+Unit tests for SF3 per-sample Vorbis handling, format conversion, and OGG/OGA processing.
 """
 
+import json
+
+import numpy as np
+import soundfile as sf
+
 from sfutils import SoundFontCompiler, SoundFontDecompiler, SoundFontParser
-from tests.sf_builder import build_minimal_sf2, make_ogg_bytes, write_sf_project
+from tests.sf_builder import (
+    build_minimal_sf2,
+    build_sf_bytes,
+    make_ogg_bytes,
+    make_sine_pcm16,
+    pack_bag,
+    pack_gen,
+    pack_inst,
+    pack_phdr,
+    pack_shdr,
+    write_sf_project,
+)
+
+
+def test_sf3_mixed_pcm_and_vorbis_samples_decompile(tmp_path):
+    """SF3 files containing both uncompressed PCM and Vorbis samples decompile cleanly."""
+    pcm = make_sine_pcm16(64)
+    pcm_bytes = pcm.tobytes() + b"\x00" * (46 * 2)
+    ogg_bytes = make_ogg_bytes(tmp_path, "vorbis.ogg", num_samples=512)
+    smpl = pcm_bytes + ogg_bytes
+    if len(smpl) % 2 == 1:
+        smpl += b"\x00"
+
+    sf3_path = tmp_path / "mixed.sf3"
+    sf3_path.write_bytes(build_sf_bytes(
+        version=(3, 1),
+        smpl_bytes=smpl,
+        phdr_records=[pack_phdr("P", 0, 0, 0)],
+        pbag_records=[pack_bag(0, 0)],
+        pgen_records=[pack_gen(41, 0, unsigned=True)],
+        inst_records=[pack_inst("I", 0)],
+        ibag_records=[pack_bag(0, 0), pack_bag(1, 0)],
+        igen_records=[pack_gen(53, 0, unsigned=True), pack_gen(53, 1, unsigned=True)],
+        shdr_records=[
+            pack_shdr("RawPCM", 0, 64, 10, 50, 44100, 60, 0, 0, 1),
+            pack_shdr("CompOgg", len(pcm_bytes), len(pcm_bytes) + len(ogg_bytes), 20, 400, 44100, 60, 0, 0, 0x0011),
+        ],
+    ))
+
+    out_dir = tmp_path / "out_mixed"
+    SoundFontDecompiler(sf3_path, out_dir).decompile()
+
+    assert (out_dir / "samples" / "RawPCM.flac").exists()
+    assert not (out_dir / "samples" / "RawPCM.ogg").exists()
+    pcm_out, sr_out = sf.read(out_dir / "samples" / "RawPCM.flac", dtype="int16")
+    assert sr_out == 44100
+    assert np.array_equal(pcm_out, pcm)
+    raw_meta = json.loads((out_dir / "samples" / "RawPCM.json").read_text(encoding="utf-8"))
+    assert raw_meta["start_loop"] == 10 and raw_meta["end_loop"] == 50
+
+    assert (out_dir / "samples" / "CompOgg.ogg").read_bytes() == ogg_bytes
+    ogg_meta = json.loads((out_dir / "samples" / "CompOgg.json").read_text(encoding="utf-8"))
+    assert ogg_meta["start_loop"] == 20 and ogg_meta["end_loop"] == 400
 
 
 def test_cross_format_conversion_uses_target_default_version(tmp_path):
@@ -25,9 +82,6 @@ def test_cross_format_conversion_uses_target_default_version(tmp_path):
 
 def test_sf3_gain_reencodes_existing_ogg_and_zero_gain_passes_through(tmp_path):
     """Existing .ogg passes through when gain is 0, and re-encodes with gain when non-zero."""
-    import numpy as np
-    import soundfile as sf
-
     mono_ogg = make_ogg_bytes(tmp_path, "mono_src.ogg", num_samples=1024)
     src_dir = write_sf_project(
         tmp_path / "gain_dir",
