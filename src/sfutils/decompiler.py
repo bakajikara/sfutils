@@ -792,14 +792,14 @@ class SoundFontDecompiler:
         Extracts a common name from left and right sample names.
         """
         # Find common part (longest common prefix)
-        common = ""
-        for i, (lc, rc) in enumerate(zip(left_name, right_name)):
+        common_chars = []
+        for lc, rc in zip(left_name, right_name):
             if lc == rc:
-                common += lc
+                common_chars.append(lc)
             else:
                 break
         # Remove trailing symbols
-        return common.rstrip("_-( ") or left_name
+        return "".join(common_chars).rstrip("_-( ") or left_name
 
 
 def main():
