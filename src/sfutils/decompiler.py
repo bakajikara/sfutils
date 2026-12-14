@@ -126,11 +126,12 @@ class SoundFontDecompiler(ABC):
         for subdir_name in ["samples", "instruments", "presets"]:
             subdir = self.output_dir / subdir_name
             if subdir.exists() and subdir.is_dir():
+                allowed_exts = RECOGNIZED_EXTENSIONS if subdir_name == "samples" else {".json"}
                 # Track filenames within this subdirectory to detect duplicates
                 seen_files = {}  # Maps (filename) -> path for duplicate detection
 
-                for file_path in subdir.rglob("*"):
-                    if file_path.is_file():
+                for file_path in sorted(subdir.rglob("*")):
+                    if file_path.is_file() and file_path.suffix.lower() in allowed_exts:
                         # Check for duplicate full filename (same name + same extension)
                         if file_path.name in seen_files:
                             all_duplicates.append((

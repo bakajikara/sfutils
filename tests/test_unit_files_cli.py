@@ -21,3 +21,17 @@ def test_cli_compile_default_output_path_with_dotted_directory(tmp_path, monkeyp
     monkeypatch.chdir(dotted_dir / "samples")
     assert main(["compile", "..", "--force"]) == 0
     assert (tmp_path / "MyFont_v1.2.sf2").exists()
+
+
+def test_unrecognized_duplicate_files_preserved_on_decompile(tmp_path):
+    """Unrecognized files in multiple subdirectories do not cause duplicate errors."""
+    sf2_in = build_minimal_sf2(tmp_path / "base.sf2")
+    work_dir = tmp_path / "work"
+    (work_dir / "samples" / "a").mkdir(parents=True)
+    (work_dir / "samples" / "b").mkdir(parents=True)
+    (work_dir / "samples" / "a" / "README.md").write_text("note a", encoding="utf-8")
+    (work_dir / "samples" / "b" / "README.md").write_text("note b", encoding="utf-8")
+
+    SoundFontDecompiler(sf2_in, work_dir).decompile()
+    assert (work_dir / "samples" / "a" / "README.md").read_text(encoding="utf-8") == "note a"
+    assert (work_dir / "samples" / "b" / "README.md").read_text(encoding="utf-8") == "note b"
