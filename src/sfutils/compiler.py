@@ -22,6 +22,7 @@ import tempfile
 from pathlib import Path
 from concurrent.futures import ThreadPoolExecutor, as_completed
 
+import numpy as np
 import soundfile as sf
 
 from .constants import AUDIO_EXTENSIONS, GENERATOR_IDS, SF_SAMPLETYPE_VORBIS
@@ -544,7 +545,6 @@ class SoundFontCompiler:
         # Apply gain if specified (convert dB to linear scale)
         if self.gain_db != 0.0:
             # dB to linear: 10^(dB/20)
-            import numpy as np
             gain_factor = np.power(10.0, self.gain_db / 20.0)
             data = data * gain_factor
 
@@ -570,7 +570,7 @@ class SoundFontCompiler:
                 .run_async(pipe_stdin=True, pipe_stdout=True, pipe_stderr=True, quiet=True)
             )
 
-            # Write float32 audio data to ffmpeg stdin and get output
+            # Write float64 audio data to ffmpeg stdin and get output
             stdout, stderr = process.communicate(input=audio_bytes)
 
             if process.returncode != 0:
