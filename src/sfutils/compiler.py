@@ -282,8 +282,23 @@ class SoundFontCompiler(ABC):
         if not samples_dir.exists():
             raise FileNotFoundError(f"samples directory not found in {self.input_dir}")
 
+        # Index audio files across all subdirectories
+        ext_priority = {ext: idx for idx, ext in enumerate(AUDIO_EXTENSIONS)}
+        audio_by_stem = {}
+        for file_path in sorted(samples_dir.rglob("*")):
+            if not file_path.is_file():
+                continue
+            ext_lower = file_path.suffix.lower()
+            if ext_lower in ext_priority:
+                existing = audio_by_stem.get(file_path.stem)
+                if existing is None or ext_priority[ext_lower] < ext_priority[existing.suffix.lower()]:
+                    audio_by_stem[file_path.stem] = file_path
+
         # Load JSON files from samples directory and subdirectories
-        json_files = sorted(samples_dir.rglob("*.json"))
+        json_files = sorted(
+            p for p in samples_dir.rglob("*")
+            if p.is_file() and p.suffix.lower() == ".json"
+        )
 
         total_files = len(json_files)
         print(f"  Loading {total_files} sample metadata files...")
@@ -293,7 +308,7 @@ class SoundFontCompiler(ABC):
         with ThreadPoolExecutor() as executor:
             # Submit all tasks and map futures to their index
             future_to_index = {
-                executor.submit(self._load_sample_metadata, json_path): idx
+                executor.submit(self._load_sample_metadata, json_path, audio_by_stem): idx
                 for idx, json_path in enumerate(json_files)
             }
 
@@ -325,7 +340,7 @@ class SoundFontCompiler(ABC):
 
         print(f"  Loaded: {len(self.samples)} sample entries from samples/")
 
-    def _load_sample_metadata(self, json_path):
+    def _load_sample_metadata(self, json_path, audio_by_stem=None):
         """
         Loads metadata for a single sample (or stereo pair).
         Returns a list of sample entries (1 for mono, 2 for stereo).
@@ -341,6 +356,9 @@ class SoundFontCompiler(ABC):
             if candidate.exists():
                 audio_path = candidate
                 break
+
+        if audio_path is None and audio_by_stem is not None:
+            audio_path = audio_by_stem.get(json_path.stem)
 
         if audio_path is None:
             raise FileNotFoundError(f"Audio file not found for: {json_path}")

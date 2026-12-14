@@ -6,7 +6,7 @@ import numpy as np
 import pytest
 import soundfile as sf
 
-from sfutils import SoundFontCompiler, SoundFontDecompiler
+from sfutils import SoundFontCompiler, SoundFontDecompiler, SoundFontParser
 from sfutils.cli import main
 from tests.sf_builder import build_minimal_sf2
 
@@ -52,3 +52,23 @@ def test_mono_json_with_stereo_audio_raises_error(tmp_path):
 
     with pytest.raises(ValueError, match="Expected mono audio"):
         SoundFontCompiler(work_dir, str(tmp_path / "out.sf2")).compile()
+
+
+def test_separated_json_and_audio_subdirectories_compile(tmp_path):
+    """Compiler resolves JSON and audio files in separate subdirectories under samples/."""
+    sf2_in = build_minimal_sf2(tmp_path / "base.sf2")
+    work_dir = tmp_path / "work"
+    SoundFontDecompiler(sf2_in, work_dir).decompile()
+
+    json_dir = work_dir / "samples" / "meta"
+    audio_dir = work_dir / "samples" / "audio"
+    json_dir.mkdir()
+    audio_dir.mkdir()
+    (work_dir / "samples" / "SineA4.json").rename(json_dir / "SineA4.json")
+    (work_dir / "samples" / "SineA4.flac").rename(audio_dir / "SineA4.flac")
+
+    rebuilt = tmp_path / "rebuilt.sf2"
+    SoundFontCompiler(work_dir, str(rebuilt)).compile()
+    parser = SoundFontParser(rebuilt)
+    parser.parse()
+    assert len(parser.get_sample_headers()) == 1
