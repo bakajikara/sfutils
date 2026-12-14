@@ -53,19 +53,19 @@ class SoundFontDecompiler:
     Automatically handles SF2 (PCM) and SF3 (Ogg Vorbis) formats.
     """
 
-    def __init__(self, sf_path, output_dir, split_stereo=False, progress_callback=None):
+    def __init__(self, input_sf, output_dir, split_stereo=False, progress_callback=None):
         """
         Initializes the SoundFont Decompiler.
 
         Args:
-            sf_path: The path to the SoundFont file.
+            input_sf: The input SoundFont file path.
             output_dir: The output directory path.
             split_stereo: Whether to split stereo samples into separate files for SF2.
             progress_callback: Optional callable(label, current, total) for progress updates.
         """
-        self.sf_path = sf_path
+        self.input_sf = input_sf
         self.output_dir = Path(output_dir)
-        self.parser = SoundFontParser(sf_path)
+        self.parser = SoundFontParser(input_sf)
         self.sample_id_to_name = {}
         self.split_stereo = split_stereo
         self.progress_callback = progress_callback
@@ -88,7 +88,7 @@ class SoundFontDecompiler:
         """
         Decompiles the file.
         """
-        logger.info("Parsing file: %s", self.sf_path)
+        logger.info("Parsing file: %s", self.input_sf)
         self.parser.parse()
         self._version = self.parser.get_version()
         self._is_sf3 = self._version.startswith("3")
