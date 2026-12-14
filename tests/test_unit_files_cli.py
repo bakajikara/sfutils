@@ -1,8 +1,12 @@
 """
-Unit tests for CLI output path handling.
+Unit tests for CLI output path handling and file validation.
 """
 
-from sfutils import SoundFontDecompiler
+import numpy as np
+import pytest
+import soundfile as sf
+
+from sfutils import SoundFontCompiler, SoundFontDecompiler
 from sfutils.cli import main
 from tests.sf_builder import build_minimal_sf2
 
@@ -35,3 +39,16 @@ def test_unrecognized_duplicate_files_preserved_on_decompile(tmp_path):
     SoundFontDecompiler(sf2_in, work_dir).decompile()
     assert (work_dir / "samples" / "a" / "README.md").read_text(encoding="utf-8") == "note a"
     assert (work_dir / "samples" / "b" / "README.md").read_text(encoding="utf-8") == "note b"
+
+
+def test_mono_json_with_stereo_audio_raises_error(tmp_path):
+    """Providing a 2-channel audio file for a mono sample raises ValueError."""
+    sf2_in = build_minimal_sf2(tmp_path / "base.sf2")
+    work_dir = tmp_path / "work"
+    SoundFontDecompiler(sf2_in, work_dir).decompile()
+
+    stereo_data = np.zeros((100, 2), dtype=np.int16)
+    sf.write(work_dir / "samples" / "SineA4.flac", stereo_data, 44100, subtype="PCM_16")
+
+    with pytest.raises(ValueError, match="Expected mono audio"):
+        SoundFontCompiler(work_dir, str(tmp_path / "out.sf2")).compile()

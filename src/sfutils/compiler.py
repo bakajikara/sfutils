@@ -992,6 +992,10 @@ class _SF2Compiler(SoundFontCompiler):
             elif channel == "right":
                 if len(data.shape) == 2:
                     data = data[:, 1]
+            elif len(data.shape) == 2 and data.shape[1] > 1:
+                raise ValueError(
+                    f"Expected mono audio for {audio_path}, but got {data.shape[1]} channels"
+                )
 
             # Convert to 24-bit PCM
             data >>= 8
@@ -1235,6 +1239,10 @@ class _SF3Compiler(SoundFontCompiler):
         elif channel == "right":
             if len(data.shape) == 2:
                 data = data[:, 1]
+        elif len(data.shape) == 2 and data.shape[1] > 1:
+            raise ValueError(
+                f"Expected mono audio for {audio_path}, but got {data.shape[1]} channels"
+            )
 
         # Apply gain if specified (convert dB to linear scale)
         if self.gain_db != 0.0:
