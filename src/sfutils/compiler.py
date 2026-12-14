@@ -21,7 +21,6 @@ import sys
 import tempfile
 from pathlib import Path
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from abc import ABC, abstractmethod
 
 import soundfile as sf
 
@@ -50,30 +49,14 @@ def _check_ffmpeg():
     return _ffmpeg_available
 
 
-class SoundFontCompiler(ABC):
+class SoundFontCompiler:
     """
     Compiles a SoundFont file from an expanded directory structure.
+    Automatically handles SF2 (PCM) and SF3 (Ogg Vorbis) formats.
     """
 
-    def __new__(cls, input_dir, output_sf, quality=None, gain=None, progress_callback=None):
-        """
-        Factory method to create a SoundFontCompiler instance.
-
-        Args:
-            input_dir: The input directory path.
-            output_sf: The output SoundFont file path.
-            quality: Ogg Vorbis quality (0.0-1.0, only for SF3). Default is 0.8.
-            gain: Gain in dB to apply to samples (only for SF3). Default is 0.0.
-            progress_callback: Optional callable(label, current, total) for progress updates.
-        """
-        # Determine subclass based on output file extension
-        ext = Path(output_sf).suffix.lower()
-        if ext == ".sf3":
-            instance = super().__new__(_SF3Compiler)
-        else:
-            instance = super().__new__(_SF2Compiler)
-
-        return instance
+    # Padding between samples in sample units (minimum 46 samples or 92 bytes)
+    SF2_SAMPLE_PADDING = 46
 
     def __init__(self, input_dir, output_sf, quality=None, gain=None, progress_callback=None):
         """
@@ -89,6 +72,21 @@ class SoundFontCompiler(ABC):
         self.input_dir = Path(input_dir)
         self.output_sf = output_sf
         self.progress_callback = progress_callback
+        self._is_sf3 = Path(output_sf).suffix.lower() == ".sf3"
+
+        # Ogg Vorbis quality setting (0.0 to 1.0)
+        if quality is not None:
+            if self._is_sf3 and not 0.0 <= quality <= 1.0:
+                raise ValueError(f"Quality must be between 0.0 and 1.0, got {quality}")
+            self.ogg_quality = quality
+        else:
+            self.ogg_quality = 0.8
+
+        # Gain setting (in dB)
+        if gain is not None:
+            self.gain_db = gain
+        else:
+            self.gain_db = 0.0
 
         # Data storage
         self.bank_info = {}
@@ -100,7 +98,6 @@ class SoundFontCompiler(ABC):
         self.sf_major_version = 0
         self.sf_minor_version = 0
 
-    @abstractmethod
     def _get_sample_padding_bytes(self):
         """
         Returns the padding bytes to add between samples for both smpl and sm24.
@@ -108,9 +105,12 @@ class SoundFontCompiler(ABC):
         Returns:
             A tuple of (smpl_padding_bytes, sm24_padding_bytes).
         """
-        pass
+        if self._is_sf3:
+            return b"", b""
+        smpl_padding = b"\x00" * self.SF2_SAMPLE_PADDING * 2  # 16-bit samples
+        sm24_padding = b"\x00" * self.SF2_SAMPLE_PADDING      # 8-bit counterparts
+        return smpl_padding, sm24_padding
 
-    @abstractmethod
     def _update_sample_offset(self, current_offset, num_samples, data_length):
         """
         Updates the sample offset after writing a sample.
@@ -123,17 +123,19 @@ class SoundFontCompiler(ABC):
         Returns:
             Updated offset.
         """
-        pass
+        if self._is_sf3:
+            return current_offset + data_length
+        return current_offset + num_samples + self.SF2_SAMPLE_PADDING
 
-    @abstractmethod
     def _get_default_soundfont_version(self):
         """
         Returns the default SoundFont version string for this format.
         SF2 returns "2.04", SF3 returns "3.01".
         """
-        pass
+        if self._is_sf3:
+            return "3.01"
+        return "2.04"
 
-    @abstractmethod
     def _build_sample_header_record(self, sample, idx):
         """
         Builds a single sample header record.
@@ -146,7 +148,46 @@ class SoundFontCompiler(ABC):
         Returns:
             46-byte sample header record.
         """
-        pass
+        # Dynamically generate sample name (add left/right suffixes)
+        base_name = sample["sample_name"]
+        if sample.get("_is_stereo"):
+            channel = sample.get("_channel")
+            name = f"{base_name}_L"[:20] if channel == "left" else f"{base_name}_R"[:20]
+        else:
+            name = base_name[:20]
+
+        name_bytes = name.ljust(20, "\x00").encode("ascii")
+
+        # Use absolute positions calculated earlier
+        start = sample.get("_absolute_start", 0)
+        end = sample.get("_absolute_end", 0)
+        sample_rate = sample.get("_sample_rate", 44100)
+
+        if self._is_sf3:
+            # SF3: Loop positions are RELATIVE to sample start
+            start_loop = sample.get("start_loop", 0)
+            end_loop = sample.get("end_loop", 0)
+            # SF3: Add Vorbis compression flag to sample type
+            sample_type = sample["sample_type"] | SF_SAMPLETYPE_VORBIS
+        else:
+            start_loop = sample.get("_absolute_start_loop", 0)
+            end_loop = sample.get("_absolute_end_loop", 0)
+            # SF2: standard sample type (no compression flag)
+            sample_type = sample["sample_type"]
+
+        return struct.pack(
+            "<20sIIIIIBbHH",
+            name_bytes,
+            start,
+            end,
+            start_loop,
+            end_loop,
+            sample_rate,
+            sample["original_key"],
+            sample["correction"],
+            sample["sample_link"],
+            sample_type
+        )
 
     def compile(self):
         """
@@ -428,7 +469,26 @@ class SoundFontCompiler(ABC):
 
         return entry
 
-    @abstractmethod
+    @staticmethod
+    def _extract_audio_channel(data, audio_path, channel):
+        """
+        Extracts the requested channel from decoded audio data, rejecting multi-channel mono inputs.
+        """
+        # Separate channels if needed
+        if channel == "left":
+            if len(data.shape) == 2:
+                return data[:, 0]
+            return data
+        elif channel == "right":
+            if len(data.shape) == 2:
+                return data[:, 1]
+            return data
+        elif len(data.shape) == 2 and data.shape[1] > 1:
+            raise ValueError(
+                f"Expected mono audio for {audio_path}, but got {data.shape[1]} channels"
+            )
+        return data
+
     def _read_audio_data(self, audio_path, channel=None):
         """
         Reads audio data from a file when needed.
@@ -438,11 +498,141 @@ class SoundFontCompiler(ABC):
             channel: "left", "right", or None (for mono).
 
         Returns:
-            Tuple of (audio_data_bytes, sample_rate, num_samples)
+            Tuple of (smpl_bytes, sm24_bytes_or_none, sample_rate, num_samples)
         """
-        pass
+        if self._is_sf3:
+            return self._read_sf3_audio_data(audio_path, channel)
+        return self._read_sf2_audio_data(audio_path, channel)
 
-    @abstractmethod
+    def _read_sf2_audio_data(self, audio_path, channel=None):
+        """
+        Reads PCM data from an audio file (FLAC, WAV, etc.) when needed.
+        """
+        try:
+            # Read as int32 with soundfile
+            data, samplerate = sf.read(audio_path, dtype="int32")
+            data = self._extract_audio_channel(data, audio_path, channel)
+
+            # Convert to 24-bit PCM
+            data >>= 8
+
+            # MSB 16 bits for the "smpl" chunk (as signed 16-bit)
+            smpl_data = (data >> 8).astype("int16").tobytes()
+            # LSB 8 bits for the "sm24" chunk (as unsigned 8-bit)
+            sm24_data = (data & 0xFF).astype("uint8").tobytes()
+
+            num_samples = len(smpl_data) // 2
+
+            return smpl_data, sm24_data, samplerate, num_samples
+        except Exception as e:
+            raise ValueError(f"Failed to read audio file {audio_path}: {e}")
+
+    def _read_sf3_audio_data(self, audio_path, channel=None):
+        """
+        Reads Ogg Vorbis data from an audio file when needed.
+        """
+        try:
+            # Pass through mono Ogg Vorbis directly when no gain adjustment is requested
+            if audio_path.suffix.lower() in (".ogg", ".oga"):
+                info = sf.info(audio_path)
+                if channel is None and info.channels > 1:
+                    raise ValueError(
+                        f"Expected mono audio for {audio_path}, but got {info.channels} channels"
+                    )
+
+                if info.subtype == "VORBIS" and info.channels == 1 and self.gain_db == 0.0:
+                    with open(audio_path, "rb") as f:
+                        ogg_data = f.read()
+                    return ogg_data, None, info.samplerate, info.frames
+
+                if info.subtype == "VORBIS" and self.gain_db != 0.0:
+                    logger.warning(
+                        "Re-encoding existing OGG file \"%s\" to apply gain (%+.1f dB).",
+                        audio_path.name,
+                        self.gain_db,
+                    )
+
+            # Read as PCM and encode to Ogg Vorbis
+            ogg_data, samplerate, num_samples = self._encode_to_ogg_vorbis(audio_path, channel)
+            return ogg_data, None, samplerate, num_samples
+        except Exception as e:
+            raise ValueError(f"Failed to read audio file {audio_path}: {e}")
+
+    def _encode_to_ogg_vorbis(self, audio_path, channel=None):
+        """
+        Encodes an audio file to Ogg Vorbis format using ffmpeg.
+
+        Args:
+            audio_path: The path to the audio file.
+            channel: "left", "right", or None (for mono).
+
+        Returns:
+            Tuple of (ogg_data_bytes, sample_rate, num_samples)
+        """
+        # Check if ffmpeg is available
+        if not _check_ffmpeg():
+            raise ImportError(
+                "ffmpeg-python library is required for encoding non-OGG files to Ogg Vorbis.\n"
+                "Install it with: pip install ffmpeg-python\n"
+                "FFmpeg must also be installed on your system."
+            )
+
+        import ffmpeg
+
+        # Read audio data to get metadata and separate channels if needed
+        data, samplerate = sf.read(audio_path, dtype="float64")
+        data = self._extract_audio_channel(data, audio_path, channel)
+
+        # Apply gain if specified (convert dB to linear scale)
+        if self.gain_db != 0.0:
+            # dB to linear: 10^(dB/20)
+            import numpy as np
+            gain_factor = np.power(10.0, self.gain_db / 20.0)
+            data = data * gain_factor
+
+        num_samples = len(data)
+
+        # Convert float64 numpy array to bytes (no conversion needed)
+        audio_bytes = data.tobytes()
+
+        # Create temporary output file
+        with tempfile.NamedTemporaryFile(suffix=".ogg", delete=False) as tmp_output:
+            tmp_output_path = tmp_output.name
+
+        try:
+            # Convert to Ogg Vorbis using ffmpeg with pipe input
+            # Quality setting: 0-10 scale, convert from 0.0-1.0 to 0-10
+            quality = int(self.ogg_quality * 10)
+
+            process = (
+                ffmpeg
+                .input("pipe:", format="f64le", acodec="pcm_f64le", ar=str(samplerate), ac=1)
+                .output(tmp_output_path, acodec="libvorbis", **{"q:a": quality, "threads": 1})
+                .overwrite_output()
+                .run_async(pipe_stdin=True, pipe_stdout=True, pipe_stderr=True, quiet=True)
+            )
+
+            # Write float32 audio data to ffmpeg stdin and get output
+            stdout, stderr = process.communicate(input=audio_bytes)
+
+            if process.returncode != 0:
+                stderr_text = stderr.decode() if stderr else "Unknown error"
+                raise ValueError(f"ffmpeg failed with return code {process.returncode}: {stderr_text}")
+
+            # Read back the encoded Ogg Vorbis data
+            with open(tmp_output_path, "rb") as f:
+                ogg_data = f.read()
+
+            return ogg_data, samplerate, num_samples
+        except Exception as e:
+            if isinstance(e, ValueError):
+                raise
+            raise ValueError(f"Failed to encode audio with ffmpeg: {e}")
+        finally:
+            # Clean up temporary file
+            if os.path.exists(tmp_output_path):
+                os.unlink(tmp_output_path)
+
     def _calculate_sample_positions(self, sample, current_offset, data_length, num_samples):
         """
         Calculates sample positions in the smpl chunk.
@@ -453,7 +643,24 @@ class SoundFontCompiler(ABC):
             data_length: The length of the audio data in bytes.
             num_samples: Number of audio frames.
         """
-        pass
+        if self._is_sf3:
+            # SF3: start and end are absolute byte offsets in smpl chunk
+            sample["_absolute_start"] = current_offset
+            sample["_absolute_end"] = current_offset + data_length
+
+            # Validate relative loop positions against decoded sample length
+            start_loop, end_loop = self._validate_loop_points(sample, num_samples)
+            sample["start_loop"] = start_loop
+            sample["end_loop"] = end_loop
+        else:
+            # Use absolute positions calculated from current offset
+            sample["_absolute_start"] = current_offset
+            sample["_absolute_end"] = current_offset + num_samples
+
+            # Validate loop positions against sample length
+            start_loop, end_loop = self._validate_loop_points(sample, num_samples)
+            sample["_absolute_start_loop"] = current_offset + start_loop
+            sample["_absolute_end_loop"] = current_offset + end_loop
 
     @staticmethod
     def _validate_loop_points(sample, num_samples):
@@ -969,385 +1176,6 @@ class SoundFontCompiler(ABC):
             if inst_id == 0 and inst_ref not in inst_name_to_id:
                 logger.warning("Instrument \"%s\" not found in mapping.", inst_ref)
             pgen_data.append(struct.pack("<Hh", 41, inst_id))
-
-
-class _SF2Compiler(SoundFontCompiler):
-    """
-    Compiler for SF2 files (PCM audio).
-    """
-
-    # Padding between samples in sample units (minimum 46 samples or 92 bytes)
-    SAMPLE_PADDING = 46
-
-    def _get_sample_padding_bytes(self):
-        """
-        Returns PCM padding bytes for SF2 (92 bytes for smpl, 46 bytes for sm24).
-        """
-        smpl_padding = b"\x00" * self.SAMPLE_PADDING * 2  # 16-bit samples
-        sm24_padding = b"\x00" * self.SAMPLE_PADDING      # 8-bit counterparts
-        return smpl_padding, sm24_padding
-
-    def _update_sample_offset(self, current_offset, num_samples, data_length):
-        """
-        Updates the sample offset in sample units for SF2.
-        """
-        return current_offset + num_samples + self.SAMPLE_PADDING
-
-    def _get_default_soundfont_version(self):
-        """
-        Returns the default SoundFont version for SF2 format.
-        """
-        return "2.04"
-
-    def _build_sample_header_record(self, sample, idx):
-        """
-        Builds a sample header record for SF2 format.
-
-        SF2 uses absolute positions from the start of the smpl chunk.
-        Loop positions are also absolute offsets.
-        Sample type is standard (mono=1, right=2, left=4).
-        """
-        # Dynamically generate sample name (add left/right suffixes)
-        base_name = sample["sample_name"]
-        if sample.get("_is_stereo"):
-            channel = sample.get("_channel")
-            name = f"{base_name}_L"[:20] if channel == "left" else f"{base_name}_R"[:20]
-        else:
-            name = base_name[:20]
-
-        name_bytes = name.ljust(20, "\x00").encode("ascii")
-
-        # Use absolute positions calculated earlier
-        start = sample.get("_absolute_start", 0)
-        end = sample.get("_absolute_end", 0)
-        start_loop = sample.get("_absolute_start_loop", 0)
-        end_loop = sample.get("_absolute_end_loop", 0)
-        sample_rate = sample.get("_sample_rate", 44100)
-
-        # SF2: standard sample type (no compression flag)
-        sample_type = sample["sample_type"]
-
-        return struct.pack(
-            "<20sIIIIIBbHH",
-            name_bytes,
-            start,
-            end,
-            start_loop,
-            end_loop,
-            sample_rate,
-            sample["original_key"],
-            sample["correction"],
-            sample["sample_link"],
-            sample_type
-        )
-
-    def _read_audio_data(self, audio_path, channel=None):
-        """
-        Reads PCM data from an audio file (FLAC, WAV, etc.) when needed.
-
-        Args:
-            audio_path: The path to the audio file.
-            channel: "left", "right", or None (for mono).
-
-        Returns:
-            Tuple of (pcm_data_bytes, sample_rate, num_samples)
-        """
-        try:
-            # Read as int32 with soundfile
-            data, samplerate = sf.read(audio_path, dtype="int32")
-
-            # Separate channels
-            if channel == "left":
-                if len(data.shape) == 2:
-                    data = data[:, 0]
-            elif channel == "right":
-                if len(data.shape) == 2:
-                    data = data[:, 1]
-            elif len(data.shape) == 2 and data.shape[1] > 1:
-                raise ValueError(
-                    f"Expected mono audio for {audio_path}, but got {data.shape[1]} channels"
-                )
-
-            # Convert to 24-bit PCM
-            data >>= 8
-
-            # MSB 16 bits for the "smpl" chunk (as signed 16-bit)
-            smpl_data = (data >> 8).astype("int16").tobytes()
-            # LSB 8 bits for the "sm24" chunk (as unsigned 8-bit)
-            sm24_data = (data & 0xFF).astype("uint8").tobytes()
-
-            num_samples = len(smpl_data) // 2
-
-            return smpl_data, sm24_data, samplerate, num_samples
-        except Exception as e:
-            raise ValueError(f"Failed to read audio file {audio_path}: {e}")
-
-    def _calculate_sample_positions(self, sample, current_offset, data_length, num_samples):
-        """
-        Calculates absolute sample positions for SF2.
-
-        SF2 uses sample units (not bytes) for all positions.
-        Loop positions are absolute offsets from the start of smpl chunk.
-
-        Args:
-            sample: The sample dictionary to update.
-            current_offset: The current offset in sample units.
-            data_length: The length of the audio data in bytes.
-            num_samples: Number of audio frames.
-        """
-        # Use absolute positions calculated from current offset
-        sample["_absolute_start"] = current_offset
-        sample["_absolute_end"] = current_offset + num_samples
-
-        # Validate loop positions against sample length
-        start_loop, end_loop = self._validate_loop_points(sample, num_samples)
-        sample["_absolute_start_loop"] = current_offset + start_loop
-        sample["_absolute_end_loop"] = current_offset + end_loop
-
-
-class _SF3Compiler(SoundFontCompiler):
-    """
-    Compiler for SF3 files (Ogg Vorbis audio).
-    """
-
-    def __init__(self, input_dir, output_sf, quality=None, gain=None, progress_callback=None):
-        """
-        Initializes the SF3 Compiler.
-
-        Args:
-            input_dir: The input directory path.
-            output_sf: The output SoundFont file path.
-            quality: Ogg Vorbis quality (0.0-1.0). Default is 0.8.
-            gain: Gain in dB to apply to samples. Default is 0.0.
-            progress_callback: Optional callable(label, current, total) for progress updates.
-        """
-        super().__init__(input_dir, output_sf, quality, gain, progress_callback)
-        # Ogg Vorbis quality setting (0.0 to 1.0)
-        if quality is not None:
-            if not 0.0 <= quality <= 1.0:
-                raise ValueError(f"Quality must be between 0.0 and 1.0, got {quality}")
-            self.ogg_quality = quality
-        else:
-            self.ogg_quality = 0.8
-
-        # Gain setting (in dB)
-        if gain is not None:
-            self.gain_db = gain
-        else:
-            self.gain_db = 0.0
-
-    def _get_sample_padding_bytes(self):
-        """
-        Returns empty padding bytes for SF3, as no padding is required.
-        """
-        return b"", b""
-
-    def _update_sample_offset(self, current_offset, num_samples, data_length):
-        """
-        Updates the sample offset in bytes for SF3.
-        For Ogg Vorbis, offsets are in bytes, not sample units.
-        """
-        return current_offset + data_length
-
-    def _get_default_soundfont_version(self):
-        """
-        Returns the default SoundFont version for SF3 format.
-        """
-        return "3.01"
-
-    def _build_sample_header_record(self, sample, idx):
-        """
-        Builds a sample header record for SF3 format.
-
-        SF3 differences:
-        - Start/end positions are absolute BYTE offsets (not sample units)
-        - Loop positions are RELATIVE to the sample start (not absolute)
-        - Sample type has 0x0010 flag added to indicate Ogg Vorbis compression
-        """
-        # Dynamically generate sample name (add left/right suffixes)
-        base_name = sample["sample_name"]
-        if sample.get("_is_stereo"):
-            channel = sample.get("_channel")
-            name = f"{base_name}_L"[:20] if channel == "left" else f"{base_name}_R"[:20]
-        else:
-            name = base_name[:20]
-
-        name_bytes = name.ljust(20, "\x00").encode("ascii")
-
-        # SF3: Start/end are absolute byte offsets in smpl chunk
-        start = sample.get("_absolute_start", 0)
-        end = sample.get("_absolute_end", 0)
-
-        # SF3: Loop positions are RELATIVE to sample start
-        # Calculate relative offsets from the original metadata
-        start_loop = sample.get("start_loop", 0)
-        end_loop = sample.get("end_loop", 0)
-
-        sample_rate = sample.get("_sample_rate", 44100)
-
-        # SF3: Add Vorbis compression flag to sample type
-        base_sample_type = sample["sample_type"]
-        sample_type = base_sample_type | SF_SAMPLETYPE_VORBIS
-
-        return struct.pack(
-            "<20sIIIIIBbHH",
-            name_bytes,
-            start,
-            end,
-            start_loop,
-            end_loop,
-            sample_rate,
-            sample["original_key"],
-            sample["correction"],
-            sample["sample_link"],
-            sample_type
-        )
-
-    def _read_audio_data(self, audio_path, channel=None):
-        """
-        Reads Ogg Vorbis data from an audio file when needed.
-
-        Args:
-            audio_path: The path to the audio file.
-            channel: "left", "right", or None (for mono).
-
-        Returns:
-            Tuple of (ogg_data_bytes, None, sample_rate, num_samples)
-        """
-        try:
-            # Pass through mono Ogg Vorbis directly when no gain adjustment is requested
-            if audio_path.suffix.lower() in (".ogg", ".oga"):
-                info = sf.info(audio_path)
-                if channel is None and info.channels > 1:
-                    raise ValueError(
-                        f"Expected mono audio for {audio_path}, but got {info.channels} channels"
-                    )
-
-                if info.subtype == "VORBIS" and info.channels == 1 and self.gain_db == 0.0:
-                    with open(audio_path, "rb") as f:
-                        ogg_data = f.read()
-                    return ogg_data, None, info.samplerate, info.frames
-
-                if info.subtype == "VORBIS" and self.gain_db != 0.0:
-                    logger.warning(
-                        "Re-encoding existing OGG file \"%s\" to apply gain (%+.1f dB).",
-                        audio_path.name,
-                        self.gain_db,
-                    )
-
-            # Read as PCM and encode to Ogg Vorbis
-            ogg_data, samplerate, num_samples = self._encode_to_ogg_vorbis(audio_path, channel)
-            return ogg_data, None, samplerate, num_samples
-        except Exception as e:
-            raise ValueError(f"Failed to read audio file {audio_path}: {e}")
-
-    def _calculate_sample_positions(self, sample, current_offset, data_length, num_samples):
-        """
-        Calculates absolute sample positions for SF3 and validates relative loop points.
-
-        SF3 uses byte offsets for start/end positions.
-        Loop positions are relative to the sample start in sample frames.
-
-        Args:
-            sample: The sample dictionary to update.
-            current_offset: The current offset in bytes.
-            data_length: The length of the audio data in bytes.
-            num_samples: Number of decoded audio frames.
-        """
-        # SF3: start and end are absolute byte offsets in smpl chunk
-        sample["_absolute_start"] = current_offset
-        sample["_absolute_end"] = current_offset + data_length
-
-        # Validate relative loop positions against decoded sample length
-        start_loop, end_loop = self._validate_loop_points(sample, num_samples)
-        sample["start_loop"] = start_loop
-        sample["end_loop"] = end_loop
-
-    def _encode_to_ogg_vorbis(self, audio_path, channel=None):
-        """
-        Encodes an audio file to Ogg Vorbis format using ffmpeg.
-
-        Args:
-            audio_path: The path to the audio file.
-            channel: "left", "right", or None (for mono).
-
-        Returns:
-            Tuple of (ogg_data_bytes, sample_rate, num_samples)
-        """
-        # Check if ffmpeg is available
-        if not _check_ffmpeg():
-            raise ImportError(
-                "ffmpeg-python library is required for encoding non-OGG files to Ogg Vorbis.\n"
-                "Install it with: pip install ffmpeg-python\n"
-                "FFmpeg must also be installed on your system."
-            )
-
-        import ffmpeg
-
-        # Read audio data to get metadata and separate channels if needed
-        data, samplerate = sf.read(audio_path, dtype="float64")
-
-        # Separate channels if needed
-        if channel == "left":
-            if len(data.shape) == 2:
-                data = data[:, 0]
-        elif channel == "right":
-            if len(data.shape) == 2:
-                data = data[:, 1]
-        elif len(data.shape) == 2 and data.shape[1] > 1:
-            raise ValueError(
-                f"Expected mono audio for {audio_path}, but got {data.shape[1]} channels"
-            )
-
-        # Apply gain if specified (convert dB to linear scale)
-        if self.gain_db != 0.0:
-            # dB to linear: 10^(dB/20)
-            import numpy as np
-            gain_factor = np.power(10.0, self.gain_db / 20.0)
-            data = data * gain_factor
-
-        num_samples = len(data)
-
-        # Convert float64 numpy array to bytes (no conversion needed)
-        audio_bytes = data.tobytes()
-
-        # Create temporary output file
-        with tempfile.NamedTemporaryFile(suffix=".ogg", delete=False) as tmp_output:
-            tmp_output_path = tmp_output.name
-
-        try:
-            # Convert to Ogg Vorbis using ffmpeg with pipe input
-            # Quality setting: 0-10 scale, convert from 0.0-1.0 to 0-10
-            quality = int(self.ogg_quality * 10)
-
-            process = (
-                ffmpeg
-                .input("pipe:", format="f64le", acodec="pcm_f64le", ar=str(samplerate), ac=1)
-                .output(tmp_output_path, acodec="libvorbis", **{"q:a": quality, "threads": 1})
-                .overwrite_output()
-                .run_async(pipe_stdin=True, pipe_stdout=True, pipe_stderr=True, quiet=True)
-            )
-
-            # Write float32 audio data to ffmpeg stdin and get output
-            stdout, stderr = process.communicate(input=audio_bytes)
-
-            if process.returncode != 0:
-                stderr_text = stderr.decode() if stderr else "Unknown error"
-                raise ValueError(f"ffmpeg failed with return code {process.returncode}: {stderr_text}")
-
-            # Read back the encoded Ogg Vorbis data
-            with open(tmp_output_path, "rb") as f:
-                ogg_data = f.read()
-
-            return ogg_data, samplerate, num_samples
-        except Exception as e:
-            if isinstance(e, ValueError):
-                raise
-            raise ValueError(f"Failed to encode audio with ffmpeg: {e}")
-        finally:
-            # Clean up temporary file
-            if os.path.exists(tmp_output_path):
-                os.unlink(tmp_output_path)
 
 
 def main():
