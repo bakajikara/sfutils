@@ -25,7 +25,7 @@ import numpy as np
 import soundfile as sf
 
 from .parser import SoundFontParser
-from .constants import GENERATOR_NAMES
+from .constants import GENERATOR_NAMES, RECOGNIZED_EXTENSIONS
 
 
 def sanitize_filename(name):
@@ -219,17 +219,16 @@ class SoundFontDecompiler(ABC):
         Only removes files with extensions recognized by the compiler.
         Does not remove files outside these directories or files with other extensions (e.g., README).
         """
-        # Extensions recognized by the compiler
-        recognized_extensions = {".json", ".flac", ".wav", ".ogg", ".oga", ".mp3"}  # Keep in sync with compiler
         removed_count = 0
 
         for subdir_name in ["samples", "instruments", "presets"]:
             subdir = self.output_dir / subdir_name
             if subdir.exists() and subdir.is_dir():
+                allowed_exts = RECOGNIZED_EXTENSIONS if subdir_name == "samples" else {".json"}
                 for file_path in list(subdir.rglob("*")):
                     if file_path.is_file() and file_path not in self.written_files:
                         # Only remove files with recognized extensions
-                        if file_path.suffix.lower() in recognized_extensions:
+                        if file_path.suffix.lower() in allowed_exts:
                             try:
                                 file_path.unlink()
                                 removed_count += 1

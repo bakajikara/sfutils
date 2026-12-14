@@ -24,7 +24,7 @@ from abc import ABC, abstractmethod
 
 import soundfile as sf
 
-from .constants import GENERATOR_IDS, SF_SAMPLETYPE_VORBIS
+from .constants import AUDIO_EXTENSIONS, GENERATOR_IDS, SF_SAMPLETYPE_VORBIS
 from .riff import make_chunk, make_list_chunk, make_zstr
 
 # ffmpeg is only required for SF3 compilation from non-OGG sources
@@ -237,23 +237,23 @@ class SoundFontCompiler(ABC):
 
             # For samples, check both JSON and audio files
             if subdir_name == "samples":
-                file_patterns = ["*.json", "*.flac", "*.wav", "*.ogg", "*.oga", "*.mp3"]
+                allowed_exts = {".json", *AUDIO_EXTENSIONS}
             else:
-                file_patterns = ["*.json"]
+                allowed_exts = {".json"}
 
             seen_files = {}
-            for pattern in file_patterns:
-                files = sorted(subdir.rglob(pattern))
-                for file_path in files:
-                    if file_path.name in seen_files:
-                        all_duplicates.append((
-                            subdir_name,
-                            file_path.name,
-                            seen_files[file_path.name],
-                            file_path
-                        ))
-                    else:
-                        seen_files[file_path.name] = file_path
+            for file_path in sorted(subdir.rglob("*")):
+                if not file_path.is_file() or file_path.suffix.lower() not in allowed_exts:
+                    continue
+                if file_path.name in seen_files:
+                    all_duplicates.append((
+                        subdir_name,
+                        file_path.name,
+                        seen_files[file_path.name],
+                        file_path
+                    ))
+                else:
+                    seen_files[file_path.name] = file_path
 
         # If duplicates were found, report all of them at once
         if all_duplicates:
@@ -327,9 +327,9 @@ class SoundFontCompiler(ABC):
         with open(json_path, "r", encoding="utf-8") as f:
             metadata = json.load(f)
 
-        # Find the corresponding audio file path (FLAC, WAV, etc.)
+        # Find the corresponding audio file path
         audio_path = None
-        for ext in [".flac", ".wav", ".ogg", ".oga", "mp3"]:  # Supported audio formats; keep in sync with decompiler _cleanup_unwritten_files
+        for ext in AUDIO_EXTENSIONS:
             candidate = json_path.with_suffix(ext)
             if candidate.exists():
                 audio_path = candidate

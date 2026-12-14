@@ -81,3 +81,8 @@ GENERATOR_NAMES = {id_: name for name, id_ in GENERATOR_IDS.items()}
 # SF3 additional flags
 # Indicates Ogg Vorbis compression (SF3 extension)
 SF_SAMPLETYPE_VORBIS = 0x0010
+
+# File format constants
+# Supported audio and metadata file extensions
+AUDIO_EXTENSIONS = (".flac", ".wav", ".ogg", ".oga", ".mp3")
+RECOGNIZED_EXTENSIONS = frozenset({".json", *AUDIO_EXTENSIONS})
