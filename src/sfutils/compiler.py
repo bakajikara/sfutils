@@ -1185,30 +1185,31 @@ class _SF3Compiler(SoundFontCompiler):
             channel: "left", "right", or None (for mono).
 
         Returns:
-            Tuple of (ogg_data_bytes, sample_rate, num_samples)
+            Tuple of (ogg_data_bytes, None, sample_rate, num_samples)
         """
         try:
-            # Pass through .ogg directly when no gain adjustment is requested
-            if audio_path.suffix.lower() == ".ogg" and self.gain_db == 0.0:
-                # Read raw Ogg Vorbis data directly
-                with open(audio_path, "rb") as f:
-                    ogg_data = f.read()
-
-                # Get metadata using soundfile
+            # Pass through mono Ogg Vorbis directly when no gain adjustment is requested
+            if audio_path.suffix.lower() in (".ogg", ".oga"):
                 info = sf.info(audio_path)
-                sample_rate = info.samplerate
-                num_samples = info.frames
+                if channel is None and info.channels > 1:
+                    raise ValueError(
+                        f"Expected mono audio for {audio_path}, but got {info.channels} channels"
+                    )
 
-                return ogg_data, None, sample_rate, num_samples
-            else:
-                if audio_path.suffix.lower() == ".ogg":
+                if info.subtype == "VORBIS" and info.channels == 1 and self.gain_db == 0.0:
+                    with open(audio_path, "rb") as f:
+                        ogg_data = f.read()
+                    return ogg_data, None, info.samplerate, info.frames
+
+                if info.subtype == "VORBIS" and self.gain_db != 0.0:
                     print(
                         f"  Warning: Re-encoding existing OGG file \"{audio_path.name}\" "
                         f"to apply gain ({self.gain_db:+.1f} dB)."
                     )
-                # Read as PCM and encode to Ogg Vorbis
-                ogg_data, samplerate, num_samples = self._encode_to_ogg_vorbis(audio_path, channel)
-                return ogg_data, None, samplerate, num_samples
+
+            # Read as PCM and encode to Ogg Vorbis
+            ogg_data, samplerate, num_samples = self._encode_to_ogg_vorbis(audio_path, channel)
+            return ogg_data, None, samplerate, num_samples
         except Exception as e:
             raise ValueError(f"Failed to read audio file {audio_path}: {e}")
 

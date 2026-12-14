@@ -52,3 +52,55 @@ def test_sf3_gain_reencodes_existing_ogg_and_zero_gain_passes_through(tmp_path):
     orig_pcm, _ = sf.read(src_dir / "samples" / "Tone.ogg", dtype="float32")
     gained_pcm, _ = sf.read(gained_dir / "samples" / "Tone.ogg", dtype="float32")
     assert np.max(np.abs(gained_pcm)) < np.max(np.abs(orig_pcm)) * 0.7
+
+
+def test_sf3_stereo_ogg_split_and_mono_2ch_error(tmp_path):
+    """2ch stereo .ogg with stereo sample_type splits to mono L/R; with mono raises ValueError."""
+    import json
+    import pytest
+    import soundfile as sf
+
+    stereo_ogg = make_ogg_bytes(tmp_path, "stereo_src.ogg", num_samples=512, channels=2)
+    src_dir = write_sf_project(
+        tmp_path / "stereo_ogg_dir",
+        version="3.01",
+        bank_name="StereoOgg",
+        sample_name="St",
+        sample_type="stereo",
+        audio_ext=".ogg",
+        audio_bytes=stereo_ogg,
+    )
+
+    out_sf3 = tmp_path / "stereo_out.sf3"
+    SoundFontCompiler(src_dir, str(out_sf3)).compile()
+
+    re_dir = tmp_path / "re_stereo"
+    SoundFontDecompiler(out_sf3, re_dir).decompile()
+    assert sf.info(re_dir / "samples" / "St_L.ogg").channels == 1
+    assert sf.info(re_dir / "samples" / "St_R.ogg").channels == 1
+
+    meta = json.loads((src_dir / "samples" / "St.json").read_text(encoding="utf-8"))
+    meta["sample_type"] = "mono"
+    (src_dir / "samples" / "St.json").write_text(json.dumps(meta), encoding="utf-8")
+    with pytest.raises(ValueError, match="Expected mono audio"):
+        SoundFontCompiler(src_dir, str(tmp_path / "bad_mono.sf3")).compile()
+
+
+def test_sf3_oga_passthrough(tmp_path):
+    """Mono Vorbis .oga passes through directly when gain is 0."""
+    mono_ogg = make_ogg_bytes(tmp_path, "mono_src.ogg", num_samples=512)
+    src_dir = write_sf_project(
+        tmp_path / "oga_dir",
+        version="3.01",
+        bank_name="OgaTest",
+        sample_name="Tone",
+        audio_ext=".oga",
+        audio_bytes=mono_ogg,
+    )
+
+    out_sf3 = tmp_path / "plain.sf3"
+    SoundFontCompiler(src_dir, str(out_sf3)).compile()
+    parser = SoundFontParser(out_sf3)
+    parser.parse()
+    shdr = parser.get_sample_headers()[0]
+    assert parser.smpl_data[shdr["start"]:shdr["end"]] == mono_ogg
