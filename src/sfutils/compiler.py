@@ -17,7 +17,6 @@ import json
 import logging
 import os
 import struct
-import sys
 import tempfile
 from pathlib import Path
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -1109,26 +1108,3 @@ class SoundFontCompiler:
             if inst_id == 0 and inst_ref not in inst_name_to_id:
                 logger.warning("Instrument \"%s\" not found in mapping.", inst_ref)
             pgen_data.append(struct.pack("<Hh", 41, inst_id))
-
-
-def main():
-    """
-    Main function to run the SoundFont compiler.
-    """
-    if len(sys.argv) < 3:
-        print(f"Usage: python {sys.argv[0]} <input_directory> <output_file>")
-        sys.exit(1)
-
-    input_dir = sys.argv[1]
-    output_sf = sys.argv[2]
-
-    if not os.path.exists(input_dir):
-        print(f"Error: Directory not found - {input_dir}")
-        sys.exit(1)
-
-    compiler = SoundFontCompiler(input_dir, output_sf)
-    compiler.compile()
-
-
-if __name__ == "__main__":
-    main()

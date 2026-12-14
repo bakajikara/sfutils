@@ -15,8 +15,6 @@ This tool expands a SoundFont file into the following structure:
 
 import json
 import logging
-import os
-import sys
 import threading
 from pathlib import Path
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -800,30 +798,3 @@ class SoundFontDecompiler:
                 break
         # Remove trailing symbols
         return "".join(common_chars).rstrip("_-( ") or left_name
-
-
-def main():
-    """
-    Main function to run the SoundFont decompiler.
-    """
-    if len(sys.argv) < 3:
-        print(f"Usage: python {sys.argv[0]} <input_file> <output_directory>")
-        sys.exit(1)
-
-    sf_file = sys.argv[1]
-    output_dir = sys.argv[2]
-
-    if not os.path.exists(sf_file):
-        print(f"Error: File not found - {sf_file}")
-        sys.exit(1)
-
-    try:
-        decompiler = SoundFontDecompiler(sf_file, output_dir)
-        decompiler.decompile()
-    except Exception as e:
-        print(f"An error occurred: {e}")
-        sys.exit(1)
-
-
-if __name__ == "__main__":
-    main()
