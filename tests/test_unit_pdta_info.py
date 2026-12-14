@@ -216,3 +216,50 @@ def test_unresolved_sample_and_instrument_references_raise_error(tmp_path):
     preset_path.write_text(json.dumps(preset_data), encoding="utf-8")
     with pytest.raises(ValueError, match="Instrument reference not found"):
         SoundFontCompiler(work_dir, str(tmp_path / "bad_inst.sf2")).compile()
+
+
+def test_non_ascii_cp1252_decode_and_utf8_byte_boundary_roundtrip(tmp_path, caplog):
+    """Non-ASCII cp1252 bytes decode cleanly and UTF-8 names truncate on character boundaries with warnings."""
+    import logging
+    from sfutils import SoundFontCompiler
+    from sfutils.riff import make_fixed_str
+
+    with caplog.at_level(logging.WARNING, logger="sfutils.riff"):
+        fixed = make_fixed_str("グランドピアノ音源", 20, suffix="_L")
+    assert len(fixed) == 20
+    decoded = fixed.split(b"\x00", 1)[0].decode("utf-8")
+    assert decoded.endswith("_L")
+    assert len(decoded.encode("utf-8")) <= 20
+    assert any("exceeds 20 bytes; truncating" in r.message for r in caplog.records)
+
+    pcm = make_sine_pcm16(64)
+    smpl = pcm.tobytes() + b"\x00" * (46 * 2)
+    cp1252_cop = "© 2025 Café".encode("cp1252") + b"\x00"
+    if len(cp1252_cop) % 2 == 1:
+        cp1252_cop += b"\x00"
+
+    sf_in = tmp_path / "non_ascii.sf2"
+    sf_in.write_bytes(build_sf_bytes(
+        smpl_bytes=smpl,
+        extra_info_chunks=[(b"ICOP", cp1252_cop)],
+        phdr_records=[pack_phdr("ピアノ".encode("utf-8"), 0, 0, 0)],
+        pbag_records=[pack_bag(0, 0)],
+        pgen_records=[pack_gen(41, 0, unsigned=True)],
+        inst_records=[pack_inst("楽器A".encode("utf-8"), 0)],
+        ibag_records=[pack_bag(0, 0)],
+        igen_records=[pack_gen(53, 0, unsigned=True)],
+        shdr_records=[pack_shdr("波形1".encode("utf-8"), 0, 64, 0, 0, 44100, 60, 0, 0, 1)],
+    ))
+
+    out_dir = tmp_path / "decompiled"
+    SoundFontDecompiler(sf_in, out_dir).decompile()
+
+    rebuilt = tmp_path / "rebuilt.sf2"
+    SoundFontCompiler(out_dir, str(rebuilt)).compile()
+
+    p2 = SoundFontParser(rebuilt)
+    p2.parse()
+    assert p2.info_data["copyright"] == "© 2025 Café"
+    assert p2.get_preset_headers()[0]["name"] == "ピアノ"
+    assert p2.get_instrument_headers()[0]["name"] == "楽器A"
+    assert p2.get_sample_headers()[0]["name"] == "波形1"
