@@ -13,10 +13,11 @@ This tool generates a SoundFont file from the following structure:
 - presets/: Preset definitions (JSON)
 """
 
-import os
-import sys
 import json
+import logging
+import os
 import struct
+import sys
 import tempfile
 from pathlib import Path
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -26,6 +27,8 @@ import soundfile as sf
 
 from .constants import AUDIO_EXTENSIONS, GENERATOR_IDS, SF_SAMPLETYPE_VORBIS
 from .riff import make_chunk, make_list_chunk, make_zstr
+
+logger = logging.getLogger(__name__)
 
 # ffmpeg is only required for SF3 compilation from non-OGG sources
 # Import it conditionally when needed
@@ -52,7 +55,7 @@ class SoundFontCompiler(ABC):
     Compiles a SoundFont file from an expanded directory structure.
     """
 
-    def __new__(cls, input_dir, output_sf, quality=None, gain=None):
+    def __new__(cls, input_dir, output_sf, quality=None, gain=None, progress_callback=None):
         """
         Factory method to create a SoundFontCompiler instance.
 
@@ -61,6 +64,7 @@ class SoundFontCompiler(ABC):
             output_sf: The output SoundFont file path.
             quality: Ogg Vorbis quality (0.0-1.0, only for SF3). Default is 0.8.
             gain: Gain in dB to apply to samples (only for SF3). Default is 0.0.
+            progress_callback: Optional callable(label, current, total) for progress updates.
         """
         # Determine subclass based on output file extension
         ext = Path(output_sf).suffix.lower()
@@ -71,7 +75,7 @@ class SoundFontCompiler(ABC):
 
         return instance
 
-    def __init__(self, input_dir, output_sf, quality=None, gain=None):
+    def __init__(self, input_dir, output_sf, quality=None, gain=None, progress_callback=None):
         """
         Initializes the SoundFont Compiler.
 
@@ -80,9 +84,11 @@ class SoundFontCompiler(ABC):
             output_sf: The output SoundFont file path.
             quality: Ogg Vorbis quality (0.0-1.0, only for SF3). Default is 0.8.
             gain: Gain in dB to apply to samples (only for SF3). Default is 0.0.
+            progress_callback: Optional callable(label, current, total) for progress updates.
         """
         self.input_dir = Path(input_dir)
         self.output_sf = output_sf
+        self.progress_callback = progress_callback
 
         # Data storage
         self.bank_info = {}
@@ -146,7 +152,7 @@ class SoundFontCompiler(ABC):
         """
         Generates an SF2 file from the directory structure.
         """
-        print(f"Compiling from: {self.input_dir}")
+        logger.info("Compiling from: %s", self.input_dir)
 
         # Load all parts
         self._load_bank_info()
@@ -160,10 +166,10 @@ class SoundFontCompiler(ABC):
         self._load_presets()
 
         # Generate the SoundFont file
-        print(f"Writing SoundFont file: {self.output_sf}")
+        logger.info("Writing SoundFont file: %s", self.output_sf)
         self._write_soundfont_file()
 
-        print("Compilation complete!")
+        logger.info("Compilation complete!")
 
     def _fix_stereo_links(self):
         """
@@ -194,10 +200,15 @@ class SoundFontCompiler(ABC):
                     sample1["sample_link"] = idx2
                     sample2["sample_link"] = idx1
                 else:
-                    print(f"  Warning: Channel mismatch in stereo pair for sample \"{sample1["sample_name"]}\" and \"{sample2["sample_name"]}\".")
+                    logger.warning(
+                        "Channel mismatch in stereo pair for sample \"%s\" and \"%s\".",
+                        sample1["sample_name"],
+                        sample2["sample_name"],
+                    )
 
             else:
-                print(f"  Warning: Incomplete stereo pair for sample(s) \"{"\", \"".join(self.samples[idx]["sample_name"] for idx in indices)}\".")
+                names = "\", \"".join(self.samples[idx]["sample_name"] for idx in indices)
+                logger.warning("Incomplete stereo pair for sample(s) \"%s\".", names)
 
     def _load_bank_info(self):
         """
@@ -220,7 +231,7 @@ class SoundFontCompiler(ABC):
         self.sf_major_version = target_major
         self.sf_minor_version = src_minor if src_major == target_major else default_minor
 
-        print(f"  Loaded: info.json")
+        logger.info("Loaded: info.json")
 
     def _check_all_duplicates(self):
         """
@@ -279,7 +290,7 @@ class SoundFontCompiler(ABC):
         json_files = sorted(samples_dir.rglob("*.json"))
 
         total_files = len(json_files)
-        print(f"  Loading {total_files} sample metadata files...")
+        logger.info("Loading %d sample metadata files...", total_files)
 
         # Process in parallel with progress display, preserving order
         sample_entries = []
@@ -298,15 +309,12 @@ class SoundFontCompiler(ABC):
                     idx = future_to_index[future]
                     results_with_index.append((idx, entries))
 
-                    # Show progress inline
-                    progress = (completed / total_files) * 100
-                    print(f"    Progress: {completed}/{total_files} ({progress:.1f}%)", end="\r")
+                    if self.progress_callback is not None:
+                        self.progress_callback("Loading samples", completed, total_files)
                 except Exception as e:
                     idx = future_to_index[future]
-                    print(f"\n  ERROR loading {json_files[idx]}: {e}")
+                    e.add_note(f"While loading {json_files[idx]}")
                     raise
-
-            print()  # Newline after progress
 
             # Sort by original index to preserve order
             results_with_index.sort(key=lambda x: x[0])
@@ -316,7 +324,7 @@ class SoundFontCompiler(ABC):
         # Add samples in the order they were loaded
         self.samples = sample_entries
 
-        print(f"  Loaded: {len(self.samples)} sample entries from samples/")
+        logger.info("Loaded: %d sample entries from samples/", len(self.samples))
 
     def _load_sample_metadata(self, json_path):
         """
@@ -457,13 +465,28 @@ class SoundFontCompiler(ABC):
         sample_name = sample.get("sample_name", "unknown")
 
         if start_loop < 0 or start_loop > num_samples:
-            print(f"  Warning: Invalid loop point in sample \"{sample_name}\" (start_loop={start_loop}, sample_length={num_samples}). Resetting to 0.")
+            logger.warning(
+                "Invalid loop point in sample \"%s\" (start_loop=%d, sample_length=%d). Resetting to 0.",
+                sample_name,
+                start_loop,
+                num_samples,
+            )
             start_loop = 0
         if end_loop < 0 or end_loop > num_samples:
-            print(f"  Warning: Invalid loop point in sample \"{sample_name}\" (end_loop={end_loop}, sample_length={num_samples}). Resetting to 0.")
+            logger.warning(
+                "Invalid loop point in sample \"%s\" (end_loop=%d, sample_length=%d). Resetting to 0.",
+                sample_name,
+                end_loop,
+                num_samples,
+            )
             end_loop = 0
         if start_loop > end_loop:
-            print(f"  Warning: Reversed loop points in sample \"{sample_name}\" (start_loop={start_loop} > end_loop={end_loop}). Resetting to 0.")
+            logger.warning(
+                "Reversed loop points in sample \"%s\" (start_loop=%d > end_loop=%d). Resetting to 0.",
+                sample_name,
+                start_loop,
+                end_loop,
+            )
             start_loop = 0
             end_loop = 0
 
@@ -497,14 +520,14 @@ class SoundFontCompiler(ABC):
                     results_with_index.append((idx, data))
                 except Exception as e:
                     idx = future_to_index[future]
-                    print(f"  ERROR loading {json_files[idx]}: {e}")
+                    e.add_note(f"While loading {json_files[idx]}")
                     raise
 
             # Sort by original index to preserve order
             results_with_index.sort(key=lambda x: x[0])
             self.instruments = [data for _, data in results_with_index]
 
-        print(f"  Loaded: {len(self.instruments)} instrument files from instruments/")
+        logger.info("Loaded: %d instrument files from instruments/", len(self.instruments))
 
     def _load_presets(self):
         """
@@ -534,14 +557,14 @@ class SoundFontCompiler(ABC):
                     results_with_index.append((idx, data))
                 except Exception as e:
                     idx = future_to_index[future]
-                    print(f"  ERROR loading {json_files[idx]}: {e}")
+                    e.add_note(f"While loading {json_files[idx]}")
                     raise
 
             # Sort by original index to preserve order
             results_with_index.sort(key=lambda x: x[0])
             self.presets = [data for _, data in results_with_index]
 
-        print(f"  Loaded: {len(self.presets)} preset files from presets/")
+        logger.info("Loaded: %d preset files from presets/", len(self.presets))
 
     def _load_json_file(self, json_path):
         """
@@ -563,17 +586,17 @@ class SoundFontCompiler(ABC):
 
             # INFO-list
             info_chunk = self._build_info_chunk()
-            print("  Writing INFO chunk...")
+            logger.info("Writing INFO chunk...")
             f.write(info_chunk)
 
             # sdta-list
             sdta_chunk = self._build_sdta_chunk()
-            print("  Writing sample data...")
+            logger.info("Writing sample data...")
             f.write(sdta_chunk)
 
             # pdta-list
             pdta_chunk = self._build_pdta_chunk()
-            print("  Writing pdta chunk...")
+            logger.info("Writing pdta chunk...")
             f.write(pdta_chunk)
 
             # Update RIFF size
@@ -651,8 +674,12 @@ class SoundFontCompiler(ABC):
                 sdta_content += make_chunk(b"sm24", final_sm24_data_bytes)
             else:
                 # This case occurs if there is 24-bit data but the target version is < 2.04
-                print(f"  Warning: 24-bit sample data found, but target version is {self.sf_major_version}.{self.sf_minor_version:02d}. "
-                      "The sm24 chunk will NOT be written, and samples will be truncated to 16-bit.")
+                logger.warning(
+                    "24-bit sample data found, but target version is %d.%02d. "
+                    "The sm24 chunk will NOT be written, and samples will be truncated to 16-bit.",
+                    self.sf_major_version,
+                    self.sf_minor_version,
+                )
 
         # Wrap everything in a LIST chunk
         return make_list_chunk(b"sdta", sdta_content)
@@ -663,7 +690,7 @@ class SoundFontCompiler(ABC):
         Returns a list of (audio_data, sample_rate, num_samples) tuples.
         """
         total_samples = len(self.samples)
-        print(f"  Processing {total_samples} samples...")
+        logger.info("Processing %d samples...", total_samples)
 
         audio_cache = [None] * total_samples
 
@@ -685,16 +712,14 @@ class SoundFontCompiler(ABC):
                     idx = future_to_index[future]
                     audio_cache[idx] = result
 
-                    # Show progress inline
-                    progress = (completed / total_samples) * 100
-                    print(f"    Encoding: {completed}/{total_samples} ({progress:.1f}%)", end="\r")
+                    if self.progress_callback is not None:
+                        self.progress_callback("Processing samples", completed, total_samples)
                 except Exception as e:
                     idx = future_to_index[future]
                     sample_name = self.samples[idx].get("sample_name", "unknown")
-                    print(f"\n  ERROR processing sample {idx} ({sample_name}): {e}")
+                    e.add_note(f"While processing sample {idx} (\"{sample_name}\")")
                     raise
 
-        print()  # Newline after progress
         return audio_cache
 
     def _build_sample_data_buffers(self, audio_cache):
@@ -714,7 +739,7 @@ class SoundFontCompiler(ABC):
         smpl_padding, sm24_padding = self._get_sample_padding_bytes()
         current_offset = 0
 
-        print(f"  Building sample data buffers...")
+        logger.info("Building sample data buffers...")
         for idx, sample in enumerate(self.samples):
             smpl_data, sm24_data, sample_rate, num_samples = audio_cache[idx]
 
@@ -942,7 +967,7 @@ class SoundFontCompiler(ABC):
             inst_ref = generators["instrument"]
             inst_id = inst_name_to_id.get(inst_ref, 0)
             if inst_id == 0 and inst_ref not in inst_name_to_id:
-                print(f"Warning: Instrument \"{inst_ref}\" not found in mapping")
+                logger.warning("Instrument \"%s\" not found in mapping.", inst_ref)
             pgen_data.append(struct.pack("<Hh", 41, inst_id))
 
 
@@ -1085,7 +1110,7 @@ class _SF3Compiler(SoundFontCompiler):
     Compiler for SF3 files (Ogg Vorbis audio).
     """
 
-    def __init__(self, input_dir, output_sf, quality=None, gain=None):
+    def __init__(self, input_dir, output_sf, quality=None, gain=None, progress_callback=None):
         """
         Initializes the SF3 Compiler.
 
@@ -1094,8 +1119,9 @@ class _SF3Compiler(SoundFontCompiler):
             output_sf: The output SoundFont file path.
             quality: Ogg Vorbis quality (0.0-1.0). Default is 0.8.
             gain: Gain in dB to apply to samples. Default is 0.0.
+            progress_callback: Optional callable(label, current, total) for progress updates.
         """
-        super().__init__(input_dir, output_sf, quality, gain)
+        super().__init__(input_dir, output_sf, quality, gain, progress_callback)
         # Ogg Vorbis quality setting (0.0 to 1.0)
         if quality is not None:
             if not 0.0 <= quality <= 1.0:
@@ -1203,9 +1229,10 @@ class _SF3Compiler(SoundFontCompiler):
                     return ogg_data, None, info.samplerate, info.frames
 
                 if info.subtype == "VORBIS" and self.gain_db != 0.0:
-                    print(
-                        f"  Warning: Re-encoding existing OGG file \"{audio_path.name}\" "
-                        f"to apply gain ({self.gain_db:+.1f} dB)."
+                    logger.warning(
+                        "Re-encoding existing OGG file \"%s\" to apply gain (%+.1f dB).",
+                        audio_path.name,
+                        self.gain_db,
                     )
 
             # Read as PCM and encode to Ogg Vorbis

@@ -10,9 +10,12 @@ This tool reads a SoundFont file and extracts its INFO, sdta, and pdta chunks,
 providing access to preset and instrument definitions, sample data, and metadata.
 """
 
+import logging
 import struct
 
 from .riff import read_chunk_header
+
+logger = logging.getLogger(__name__)
 
 
 def _truncate_at_null(s):
@@ -72,7 +75,7 @@ class SoundFontParser:
 
         # Return the cached version
         if "version" not in self.info_data:
-            print("  Warning: Mandatory \"ifil\" sub-chunk is missing; assuming version 2.01.")
+            logger.warning("Mandatory \"ifil\" sub-chunk is missing; assuming version 2.01.")
             return "2.01"
         return self.info_data["version"]
 
@@ -110,9 +113,10 @@ class SoundFontParser:
                 actual_size = f.tell()
                 riff_end = 8 + file_size
                 if riff_end > actual_size:
-                    print(
-                        f"  Warning: RIFF header declares {riff_end} bytes, "
-                        f"but file has {actual_size} bytes; clamping."
+                    logger.warning(
+                        "RIFF header declares %d bytes, but file has %d bytes; clamping.",
+                        riff_end,
+                        actual_size,
                     )
                     riff_end = actual_size
                 f.seek(12)
@@ -128,7 +132,7 @@ class SoundFontParser:
         """
         remaining = chunk_end - self.file.tell()
         if remaining < 8:
-            print(f"  Warning: Ignoring {remaining} trailing byte(s) in {chunk_name} chunk.")
+            logger.warning("Ignoring %d trailing byte(s) in %s chunk.", remaining, chunk_name)
             return None
         return read_chunk_header(self.file)
 
@@ -139,9 +143,12 @@ class SoundFontParser:
         max_size = max(0, chunk_end - self.file.tell())
         if sub_size > max_size:
             cid = sub_id.decode("ascii", errors="ignore")
-            print(
-                f"  Warning: {parent_name} sub-chunk \"{cid}\" exceeds boundary "
-                f"({sub_size} > {max_size} bytes); clamping."
+            logger.warning(
+                "%s sub-chunk \"%s\" exceeds boundary (%d > %d bytes); clamping.",
+                parent_name,
+                cid,
+                sub_size,
+                max_size,
             )
             return max_size
         return sub_size
@@ -156,7 +163,7 @@ class SoundFontParser:
         pos = self.file.tell()
         pad = self.file.read(1)
         if pad != b"\x00":
-            print(f"  Warning: Missing RIFF pad byte after odd-sized chunk '{chunk_label}'; continuing leniently.")
+            logger.warning("Missing RIFF pad byte after odd-sized chunk \"%s\"; continuing leniently.", chunk_label)
             self.file.seek(pos)
 
     def _parse_chunks(self, riff_end, info_only=False):
@@ -173,13 +180,13 @@ class SoundFontParser:
                 chunk_end = chunk_start + chunk_size
                 if chunk_end > riff_end:
                     cid = chunk_id.decode("ascii", errors="ignore")
-                    print(f"  Warning: Chunk \"{cid}\" exceeds RIFF boundary; clamping.")
+                    logger.warning("Chunk \"%s\" exceeds RIFF boundary; clamping.", cid)
                     chunk_end = riff_end
                     chunk_size = chunk_end - chunk_start
 
                 if chunk_id == b"LIST":
                     if chunk_size < 4:
-                        print(f"  Warning: Skipping LIST chunk with invalid size ({chunk_size} bytes).")
+                        logger.warning("Skipping LIST chunk with invalid size (%d bytes).", chunk_size)
                     else:
                         list_type = self.file.read(4)
                         if list_type == b"INFO":

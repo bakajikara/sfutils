@@ -13,9 +13,10 @@ This tool expands a SoundFont file into the following structure:
 - presets/: Preset definitions (JSON)
 """
 
+import json
+import logging
 import os
 import sys
-import json
 import threading
 from pathlib import Path
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -26,6 +27,8 @@ import soundfile as sf
 
 from .parser import SoundFontParser
 from .constants import GENERATOR_NAMES, RECOGNIZED_EXTENSIONS
+
+logger = logging.getLogger(__name__)
 
 
 def sanitize_filename(name):
@@ -50,7 +53,7 @@ class SoundFontDecompiler(ABC):
     Decompiles a SoundFont file into a directory structure.
     Automatically handles SF2 (PCM) and SF3 (Ogg Vorbis) formats.
     """
-    def __new__(cls, sf_path, output_dir, split_stereo=False):
+    def __new__(cls, sf_path, output_dir, split_stereo=False, progress_callback=None):
         """
         Factory method to create a SoundFontDecompiler instance.
         """
@@ -64,19 +67,22 @@ class SoundFontDecompiler(ABC):
 
         return instance
 
-    def __init__(self, sf_path, output_dir, split_stereo=False):
+    def __init__(self, sf_path, output_dir, split_stereo=False, progress_callback=None):
         """
         Initializes the SoundFont Decompiler.
 
         Args:
             sf_path: The path to the SoundFont file.
             output_dir: The output directory path.
+            split_stereo: Whether to split stereo samples into separate files for SF2.
+            progress_callback: Optional callable(label, current, total) for progress updates.
         """
         self.sf_path = sf_path
         self.output_dir = Path(output_dir)
         self.parser = SoundFontParser(sf_path)
         self.sample_id_to_name = {}
         self.split_stereo = split_stereo
+        self.progress_callback = progress_callback
 
         # Track existing files in the output directory
         self.existing_files_map = {}  # Maps basename -> full path
@@ -94,12 +100,12 @@ class SoundFontDecompiler(ABC):
         """
         Decompiles the file.
         """
-        print(f"Parsing file: {self.sf_path}")
+        logger.info("Parsing file: %s", self.sf_path)
         self.parser.parse()
 
         # Create output directory
         self.output_dir.mkdir(parents=True, exist_ok=True)
-        print(f"Decompiling to: {self.output_dir}")
+        logger.info("Decompiling to: %s", self.output_dir)
 
         # Scan existing files in subdirectories
         self._scan_existing_files()
@@ -113,7 +119,7 @@ class SoundFontDecompiler(ABC):
         # Clean up unwritten files
         self._cleanup_unwritten_files()
 
-        print("Decompilation complete!")
+        logger.info("Decompilation complete!")
 
     def _scan_existing_files(self):
         """
@@ -233,9 +239,9 @@ class SoundFontDecompiler(ABC):
                             try:
                                 file_path.unlink()
                                 removed_count += 1
-                                print(f"  Removed: {file_path.relative_to(self.output_dir)}")
+                                logger.info("Removed: %s", file_path.relative_to(self.output_dir))
                             except Exception as e:
-                                print(f"  Warning: Could not remove {file_path}: {e}")
+                                logger.warning("Could not remove %s: %s", file_path, e)
 
                 # Remove empty directories
                 for dir_path in sorted(subdir.rglob("*"), key=lambda p: len(p.parts), reverse=True):
@@ -246,7 +252,7 @@ class SoundFontDecompiler(ABC):
                             pass
 
         if removed_count > 0:
-            print(f"  Cleaned up {removed_count} old file(s)")
+            logger.info("Cleaned up %d old file(s)", removed_count)
 
     def _export_bank_info(self):
         """
@@ -255,7 +261,7 @@ class SoundFontDecompiler(ABC):
         output_path = self.output_dir / "info.json"
         with open(output_path, "w", encoding="utf-8") as f:
             json.dump(self.parser.info_data, f, indent=2, ensure_ascii=False)
-        print(f"  Created: info.json")
+        logger.info("Created: info.json")
 
     def _export_samples(self):
         """
@@ -278,7 +284,7 @@ class SoundFontDecompiler(ABC):
         for result in results:
             self.sample_id_to_name.update(result)
 
-        print(f"  Created: {len(results)} sample files in samples/")
+        logger.info("Created: %d sample files in samples/", len(results))
 
     def _get_valid_sm24_data(self, smpl_data, sm24_data):
         """
@@ -291,9 +297,10 @@ class SoundFontDecompiler(ABC):
         half_size = len(smpl_data) // 2
         even_half_size = half_size + (half_size % 2)
         if len(sm24_data) not in (half_size, even_half_size):
-            print(
-                f"  Warning: Ignoring sm24 chunk due to size mismatch "
-                f"(sm24={len(sm24_data)}, expected={even_half_size})."
+            logger.warning(
+                "Ignoring sm24 chunk due to size mismatch (sm24=%d, expected=%d).",
+                len(sm24_data),
+                even_half_size,
             )
             return b""
 
@@ -304,9 +311,9 @@ class SoundFontDecompiler(ABC):
         except ValueError:
             major, minor = 2, 1
         if (major, minor) < (2, 4):
-            print(
-                f"  Warning: sm24 chunk found in version {version_str}; "
-                "preserving 24-bit data."
+            logger.warning(
+                "sm24 chunk found in version %s; preserving 24-bit data.",
+                version_str,
             )
 
         return sm24_data
@@ -373,7 +380,10 @@ class SoundFontDecompiler(ABC):
                 processed.add(linked_idx)
             else:
                 if is_stereo:
-                    print(f"    WARNING: Invalid or broken stereo pair found for sample \"{header["name"]}\". Treating as a single channel.")
+                    logger.warning(
+                        "Invalid or broken stereo pair found for sample \"%s\". Treating as a single channel.",
+                        header["name"],
+                    )
 
                 # Prepare mono task
                 initial_basename = sanitize_filename(header["name"])
@@ -406,13 +416,16 @@ class SoundFontDecompiler(ABC):
         Processes sample tasks in parallel with progress display.
         """
         total_tasks = len(tasks)
-        print(f"  Processing {total_tasks} samples...")
+        logger.info("Processing %d samples...", total_tasks)
 
         # Show warnings for duplicates
         for task in tasks:
             if task.get("original_name"):
-                print(f"    WARNING: Duplicate sample name found. Original: \"{task["original_name"]}\"")
-                print(f"      -> Renaming to: \"{task["basename"]}\"")
+                logger.warning(
+                    "Duplicate sample name \"%s\"; renaming to \"%s\".",
+                    task["original_name"],
+                    task["basename"],
+                )
 
         results = []
         with ThreadPoolExecutor() as executor:
@@ -434,16 +447,12 @@ class SoundFontDecompiler(ABC):
                     if result:
                         results.append(result)
 
-                        # Show progress inline
-                        progress = (completed / total_tasks) * 100
-                        print(f"    Progress: {completed}/{total_tasks} ({progress:.1f}%)", end="\r")
+                        if self.progress_callback is not None:
+                            self.progress_callback("Processing samples", completed, total_tasks)
                 except Exception as e:
                     task = future_to_task[future]
-                    print(f"\n  ERROR processing sample {task.get("idx", "unknown")}: {e}")
+                    e.add_note(f"While processing sample {task.get("idx", "unknown")}")
                     raise
-
-            # Print newline after progress is complete
-            print()
 
         return results
 
@@ -577,7 +586,7 @@ class SoundFontDecompiler(ABC):
                 json.dump(inst_data, f, indent=2, ensure_ascii=False)
             self.written_files.add(output_path)
 
-        print(f"  Created: {len(inst_headers)} instrument files in instruments/")
+        logger.info("Created: %d instrument files in instruments/", len(inst_headers))
 
     def _export_presets(self):
         """
@@ -617,7 +626,7 @@ class SoundFontDecompiler(ABC):
                 json.dump(preset_data, f, indent=2, ensure_ascii=False)
             self.written_files.add(output_path)
 
-        print(f"  Created: {len(preset_headers)} preset files in presets/")
+        logger.info("Created: %d preset files in presets/", len(preset_headers))
 
     def _translate_instrument_generators(self, gen_records, sample_headers):
         """
@@ -810,13 +819,28 @@ class _SF2Decompiler(SoundFontDecompiler):
         # Validate loop points: they must be within [0, sample_length] and start_loop <= end_loop
         # If invalid (negative, too large, or reversed), reset to 0
         if rel_start_loop < 0 or rel_start_loop > sample_length:
-            print(f"  Warning: Invalid loop points in sample '{sample_name}' (start_loop={rel_start_loop}, sample_length={sample_length}). Resetting to 0.")
+            logger.warning(
+                "Invalid loop points in sample \"%s\" (start_loop=%d, sample_length=%d). Resetting to 0.",
+                sample_name,
+                rel_start_loop,
+                sample_length,
+            )
             rel_start_loop = 0
         if rel_end_loop < 0 or rel_end_loop > sample_length:
-            print(f"  Warning: Invalid loop points in sample '{sample_name}' (end_loop={rel_end_loop}, sample_length={sample_length}). Resetting to 0.")
+            logger.warning(
+                "Invalid loop points in sample \"%s\" (end_loop=%d, sample_length=%d). Resetting to 0.",
+                sample_name,
+                rel_end_loop,
+                sample_length,
+            )
             rel_end_loop = 0
         if rel_start_loop > rel_end_loop:
-            print(f"  Warning: Invalid loop points in sample '{sample_name}' (start_loop > end_loop). Resetting to 0.")
+            logger.warning(
+                "Invalid loop points in sample \"%s\" (start_loop=%d > end_loop=%d). Resetting to 0.",
+                sample_name,
+                rel_start_loop,
+                rel_end_loop,
+            )
             rel_start_loop = 0
             rel_end_loop = 0
 
