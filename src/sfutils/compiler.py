@@ -25,6 +25,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 import soundfile as sf
 
 from .constants import AUDIO_EXTENSIONS, GENERATOR_IDS, SF_SAMPLETYPE_VORBIS
+from .files import scan_project_files
 from .riff import make_chunk, make_list_chunk, make_zstr
 
 logger = logging.getLogger(__name__)
@@ -199,7 +200,7 @@ class SoundFontCompiler:
         self._load_bank_info()
 
         # Check for duplicates across all subdirectories before loading
-        self._check_all_duplicates()
+        scan_project_files(self.input_dir, "input")
 
         self._load_samples()
         self._fix_stereo_links()  # Fix stereo sample links after loading
@@ -273,49 +274,6 @@ class SoundFontCompiler:
         self.sf_minor_version = src_minor if src_major == target_major else default_minor
 
         logger.info("Loaded: info.json")
-
-    def _check_all_duplicates(self):
-        """
-        Checks for duplicate filenames across all subdirectories (samples, instruments, presets).
-        Reports all duplicates at once before proceeding with compilation.
-        For samples, checks both JSON and audio files (.flac, .wav, .ogg, .oga, .mp3).
-        """
-        all_duplicates = []
-
-        for subdir_name in ["samples", "instruments", "presets"]:
-            subdir = self.input_dir / subdir_name
-            if not subdir.exists():
-                continue
-
-            # For samples, check both JSON and audio files
-            if subdir_name == "samples":
-                allowed_exts = {".json", *AUDIO_EXTENSIONS}
-            else:
-                allowed_exts = {".json"}
-
-            seen_files = {}
-            for file_path in sorted(subdir.rglob("*")):
-                if not file_path.is_file() or file_path.suffix.lower() not in allowed_exts:
-                    continue
-                if file_path.name in seen_files:
-                    all_duplicates.append((
-                        subdir_name,
-                        file_path.name,
-                        seen_files[file_path.name],
-                        file_path
-                    ))
-                else:
-                    seen_files[file_path.name] = file_path
-
-        # If duplicates were found, report all of them at once
-        if all_duplicates:
-            error_msg = "Duplicate filenames found in the input directory:\n\n"
-            for subdir_name, filename, path1, path2 in all_duplicates:
-                error_msg += f"Duplicate in {subdir_name}/: \"{filename}\"\n"
-                error_msg += f"  1. {path1.relative_to(self.input_dir)}\n"
-                error_msg += f"  2. {path2.relative_to(self.input_dir)}\n\n"
-            error_msg += "Please reorganize your files to avoid duplicate names within the same subdirectory."
-            raise ValueError(error_msg)
 
     def _load_samples(self):
         """

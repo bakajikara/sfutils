@@ -24,8 +24,9 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 import numpy as np
 import soundfile as sf
 
-from .parser import SoundFontParser
 from .constants import GENERATOR_NAMES, RECOGNIZED_EXTENSIONS
+from .files import PROJECT_SUBDIRS, scan_project_files
+from .parser import SoundFontParser
 
 logger = logging.getLogger(__name__)
 
@@ -117,47 +118,19 @@ class SoundFontDecompiler:
         Creates a mapping of (subdir_name, basename) -> full path for later lookup.
         Raises an error if duplicate filenames with the same extension are found within the same subdirectory hierarchy.
         """
-        all_duplicates = []  # Collect all duplicates before raising error
+        files_by_subdir = scan_project_files(self.output_dir, "output")
 
-        for subdir_name in ["samples", "instruments", "presets"]:
-            subdir = self.output_dir / subdir_name
-            if subdir.exists() and subdir.is_dir():
-                allowed_exts = RECOGNIZED_EXTENSIONS if subdir_name == "samples" else {".json"}
-                # Track filenames within this subdirectory to detect duplicates
-                seen_files = {}  # Maps (filename) -> path for duplicate detection
+        for subdir_name, file_paths in files_by_subdir.items():
+            for file_path in file_paths:
+                # Store with full filename including extension
+                key_full = (subdir_name, file_path.name)
+                self.existing_files_map[key_full] = file_path
 
-                for file_path in sorted(subdir.rglob("*")):
-                    if file_path.is_file() and file_path.suffix.lower() in allowed_exts:
-                        # Check for duplicate full filename (same name + same extension)
-                        if file_path.name in seen_files:
-                            all_duplicates.append((
-                                subdir_name,
-                                file_path.name,
-                                seen_files[file_path.name],
-                                file_path
-                            ))
-                        else:
-                            seen_files[file_path.name] = file_path
-
-                        # Store with full filename including extension
-                        key_full = (subdir_name, file_path.name)
-                        self.existing_files_map[key_full] = file_path
-
-                        # Also store with stem only (without extension) for matching
-                        key_stem = (subdir_name, file_path.stem)
-                        # Only store if not already present to avoid overwriting
-                        if key_stem not in self.existing_files_map:
-                            self.existing_files_map[key_stem] = file_path
-
-        # If duplicates were found, report all of them at once
-        if all_duplicates:
-            error_msg = "Duplicate filenames found in the output directory:\n\n"
-            for subdir_name, filename, path1, path2 in all_duplicates:
-                error_msg += f"Duplicate in {subdir_name}/: \"{filename}\"\n"
-                error_msg += f"  1. {path1.relative_to(self.output_dir)}\n"
-                error_msg += f"  2. {path2.relative_to(self.output_dir)}\n\n"
-            error_msg += "Please reorganize your files to avoid duplicate names within the same subdirectory."
-            raise ValueError(error_msg)
+                # Also store with stem only (without extension) for matching
+                key_stem = (subdir_name, file_path.stem)
+                # Only store if not already present to avoid overwriting
+                if key_stem not in self.existing_files_map:
+                    self.existing_files_map[key_stem] = file_path
 
     def _find_existing_file(self, subdir_name, basename, extension):
         """
@@ -218,7 +191,7 @@ class SoundFontDecompiler:
         """
         removed_count = 0
 
-        for subdir_name in ["samples", "instruments", "presets"]:
+        for subdir_name in PROJECT_SUBDIRS:
             subdir = self.output_dir / subdir_name
             if subdir.exists() and subdir.is_dir():
                 allowed_exts = RECOGNIZED_EXTENSIONS if subdir_name == "samples" else {".json"}
