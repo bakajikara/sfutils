@@ -555,8 +555,11 @@ class SoundFontCompiler(ABC):
 
             # Update RIFF size
             file_size = f.tell()
+            riff_size = file_size - 8
+            if riff_size > 0xFFFFFFFF:
+                raise ValueError(f"SoundFont file exceeds 4 GiB RIFF limit ({file_size} bytes)")
             f.seek(riff_size_pos)
-            f.write(struct.pack("<I", file_size - 8))
+            f.write(struct.pack("<I", riff_size))
 
     def _build_info_chunk(self):
         """
@@ -762,12 +765,15 @@ class SoundFontCompiler(ABC):
         for inst in self.instruments:
             name = inst["name"][:20].ljust(20, "\x00").encode("ascii")
             bag_ndx = len(ibag_data)
+            self._check_uint16_limit("ibag", bag_ndx)
             inst_record = struct.pack("<20sH", name, bag_ndx)
             inst_data.append(inst_record)
 
             # Process zones
             for zone in inst["zones"]:
                 gen_ndx, mod_ndx = len(igen_data), len(imod_data)
+                self._check_uint16_limit("igen", gen_ndx)
+                self._check_uint16_limit("imod", mod_ndx)
                 ibag_data.append(struct.pack("<HH", gen_ndx, mod_ndx))
 
                 # Add modulators
@@ -786,12 +792,23 @@ class SoundFontCompiler(ABC):
                 self._add_instrument_generators(igen_data, zone["generators"], sample_name_to_id)
 
         # Terminators
+        self._check_uint16_limit("ibag", len(ibag_data))
+        self._check_uint16_limit("igen", len(igen_data))
+        self._check_uint16_limit("imod", len(imod_data))
         inst_data.append(b"EOI".ljust(20, b"\x00") + struct.pack("<H", len(ibag_data)))
         ibag_data.append(struct.pack("<HH", len(igen_data), len(imod_data)))
         imod_data.append(struct.pack("<HHhHH", 0, 0, 0, 0, 0))
         igen_data.append(struct.pack("<Hh", 0, 0))
 
         return inst_data, ibag_data, imod_data, igen_data
+
+    @staticmethod
+    def _check_uint16_limit(label, count):
+        """
+        Validates that a Hydra table index fits in a 16-bit unsigned integer.
+        """
+        if count > 0xFFFF:
+            raise ValueError(f"Hydra \"{label}\" count ({count}) exceeds 16-bit WORD limit (65535)")
 
     def _add_instrument_generators(self, igen_data, generators, sample_name_to_id):
         """
@@ -831,6 +848,7 @@ class SoundFontCompiler(ABC):
         for preset in self.presets:
             name = preset["name"][:20].ljust(20, "\x00").encode("ascii")
             bag_ndx = len(pbag_data)
+            self._check_uint16_limit("pbag", bag_ndx)
             phdr_record = struct.pack(
                 "<20sHHHIII",
                 name,
@@ -846,6 +864,8 @@ class SoundFontCompiler(ABC):
             # Process zones
             for zone in preset["zones"]:
                 gen_ndx, mod_ndx = len(pgen_data), len(pmod_data)
+                self._check_uint16_limit("pgen", gen_ndx)
+                self._check_uint16_limit("pmod", mod_ndx)
                 pbag_data.append(struct.pack("<HH", gen_ndx, mod_ndx))
 
                 # Add modulators
@@ -864,6 +884,9 @@ class SoundFontCompiler(ABC):
                 self._add_preset_generators(pgen_data, zone["generators"], inst_name_to_id)
 
         # Terminators
+        self._check_uint16_limit("pbag", len(pbag_data))
+        self._check_uint16_limit("pgen", len(pgen_data))
+        self._check_uint16_limit("pmod", len(pmod_data))
         phdr_data.append(b"EOP".ljust(20, b"\x00") + struct.pack("<HHHIII", 0, 0, len(pbag_data), 0, 0, 0))
         pbag_data.append(struct.pack("<HH", len(pgen_data), len(pmod_data)))
         pmod_data.append(struct.pack("<HHhHH", 0, 0, 0, 0, 0))
