@@ -33,9 +33,10 @@ logger = logging.getLogger(__name__)
 class _ConsoleOutput:
     """Coordinates console logging and inline TTY progress updates."""
 
-    def __init__(self, stdout=None, stderr=None):
+    def __init__(self, stdout=None, stderr=None, quiet: bool = False):
         self._stdout = stdout if stdout is not None else sys.stdout
         self._stderr = stderr if stderr is not None else sys.stderr
+        self._quiet = quiet
         self._lock = threading.Lock()
         self._active_progress = ""
 
@@ -69,8 +70,8 @@ class _ConsoleOutput:
                 self._stdout.flush()
 
     def update_progress(self, label: str, current: int, total: int) -> None:
-        # Skip inline progress when output is not an interactive terminal
-        if total <= 0 or not self._is_tty():
+        # Skip inline progress when quiet mode is enabled or output is not a terminal
+        if self._quiet or total <= 0 or not self._is_tty():
             return
 
         with self._lock:
@@ -118,7 +119,7 @@ class _ConsoleLogHandler(logging.Handler):
 
 
 @contextmanager
-def _configure_cli_logging(console: _ConsoleOutput):
+def _configure_cli_logging(console: _ConsoleOutput, quiet: bool):
     """Temporarily attaches the CLI handler to the sfutils package logger."""
     pkg_logger = logging.getLogger("sfutils")
     # Save existing logger configuration to restore on exit
@@ -129,7 +130,7 @@ def _configure_cli_logging(console: _ConsoleOutput):
     # Route package logs exclusively through the CLI console handler
     handler = _ConsoleLogHandler(console)
     pkg_logger.handlers = [handler]
-    pkg_logger.setLevel(logging.INFO)
+    pkg_logger.setLevel(logging.WARNING if quiet else logging.INFO)
     pkg_logger.propagate = False
     try:
         yield
@@ -164,6 +165,7 @@ def _build_root_parser():
     c_compile.add_argument("input_directory", help="Input directory with info.json, samples/, instruments/, presets/")
     c_compile.add_argument("output_file", nargs="?", help="Output SoundFont file path (default: <input_dir_name>.sf2 or .sf3 based on info.json)")
     c_compile.add_argument("-f", "--force", action="store_true", help="Force overwrite without confirmation")
+    c_compile.add_argument("--quiet", action="store_true", help="Suppress informational and progress output")
     c_compile.add_argument("-q", "--quality", type=float, metavar="QUALITY", help="Ogg Vorbis quality for SF3 (0.0-1.0, default: 0.8)")
     c_compile.add_argument("-g", "--gain", type=float, metavar="DB", help="Gain in dB to apply to samples for SF3 (e.g., -1 for 1dB reduction, default: 0.0)")
 
@@ -171,6 +173,7 @@ def _build_root_parser():
     c_decompile.add_argument("input_file", help="Input SoundFont file path")
     c_decompile.add_argument("output_directory", nargs="?", help="Output directory to create (default: same name as input file)")
     c_decompile.add_argument("-f", "--force", action="store_true", help="Force overwrite without confirmation")
+    c_decompile.add_argument("--quiet", action="store_true", help="Suppress informational and progress output")
     c_decompile.add_argument("-s", "--split-stereo", action="store_true", help="Output stereo samples as separate left and right channel files for SF2. SF3 always splits them.")
 
     return p
@@ -186,9 +189,10 @@ def main(argv=None):
     parser = _build_root_parser()
     args = parser.parse_args(argv)
 
-    console = _ConsoleOutput()
+    quiet = getattr(args, "quiet", False)
+    console = _ConsoleOutput(quiet=quiet)
 
-    with _configure_cli_logging(console):
+    with _configure_cli_logging(console, quiet=quiet):
         try:
             if args.command == "compile":
                 inp = Path(args.input_directory)
