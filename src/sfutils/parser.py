@@ -71,7 +71,10 @@ class SoundFontParser:
             self._parse(info_only=True)
 
         # Return the cached version
-        return self.info_data.get("version", "2.01")
+        if "version" not in self.info_data:
+            print("  Warning: Mandatory \"ifil\" sub-chunk is missing; assuming version 2.01.")
+            return "2.01"
+        return self.info_data["version"]
 
     def parse(self):
         """
