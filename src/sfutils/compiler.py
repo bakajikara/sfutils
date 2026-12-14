@@ -1099,7 +1099,7 @@ class SoundFontCompiler:
             if gen_name in ["keyRange", "velRange", "instrument"]:
                 continue
             gen_id = GENERATOR_IDS.get(gen_name)
-            if gen_id:
+            if gen_id is not None:
                 pgen_data.append(struct.pack("<Hh", gen_id, gen_value))
 
         # instrument last
