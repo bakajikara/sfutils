@@ -17,13 +17,127 @@ entry points (they must be callables taking no arguments).
 from __future__ import annotations
 
 import argparse
+from contextlib import contextmanager
 import json
+import logging
 import sys
+import threading
 from pathlib import Path
-
 
 from .compiler import SoundFontCompiler
 from .decompiler import SoundFontDecompiler
+
+logger = logging.getLogger(__name__)
+
+
+class _ConsoleOutput:
+    """Coordinates console logging and inline TTY progress updates."""
+
+    def __init__(self, stdout=None, stderr=None):
+        self._stdout = stdout if stdout is not None else sys.stdout
+        self._stderr = stderr if stderr is not None else sys.stderr
+        self._lock = threading.Lock()
+        self._active_progress = ""
+
+    def _is_tty(self) -> bool:
+        isatty = getattr(self._stdout, "isatty", None)
+        if callable(isatty):
+            return bool(isatty())
+        return False
+
+    def write_log(self, level: int, message: str) -> None:
+        with self._lock:
+            # Clear the active progress line before emitting a log line
+            if self._active_progress:
+                self._stdout.write("\r\x1b[K")
+                self._stdout.flush()
+
+            # Route warnings and errors to stderr and normal info to stdout
+            if level >= logging.ERROR:
+                self._stderr.write(f"Error: {message}\n")
+                self._stderr.flush()
+            elif level >= logging.WARNING:
+                self._stderr.write(f"Warning: {message}\n")
+                self._stderr.flush()
+            else:
+                self._stdout.write(f"{message}\n")
+                self._stdout.flush()
+
+            # Redraw the active progress line below the log output
+            if self._active_progress:
+                self._stdout.write(self._active_progress)
+                self._stdout.flush()
+
+    def update_progress(self, label: str, current: int, total: int) -> None:
+        # Skip inline progress when output is not an interactive terminal
+        if total <= 0 or not self._is_tty():
+            return
+
+        with self._lock:
+            # Remove the temporary progress line once the step completes
+            if current >= total:
+                if self._active_progress:
+                    self._stdout.write("\r\x1b[K")
+                    self._stdout.flush()
+                    self._active_progress = ""
+                return
+
+            # Overwrite the current terminal line with updated progress
+            percent = (current / total) * 100
+            line = f"\r\x1b[K{label}: {current}/{total} ({percent:.1f}%)"
+            self._stdout.write(line)
+            self._active_progress = line
+            self._stdout.flush()
+
+    def clear_progress(self) -> None:
+        with self._lock:
+            if self._active_progress:
+                self._stdout.write("\r\x1b[K")
+                self._stdout.flush()
+                self._active_progress = ""
+
+    def write_error(self, exc: Exception) -> None:
+        # Clear any partial progress line before reporting the fatal error
+        self.clear_progress()
+        with self._lock:
+            self._stderr.write(f"Error: {exc}\n")
+            for note in getattr(exc, "__notes__", ()):
+                self._stderr.write(f"  {note}\n")
+            self._stderr.flush()
+
+
+class _ConsoleLogHandler(logging.Handler):
+    """Logging handler that forwards records to _ConsoleOutput."""
+
+    def __init__(self, console: _ConsoleOutput):
+        super().__init__()
+        self._console = console
+
+    def emit(self, record: logging.LogRecord) -> None:
+        self._console.write_log(record.levelno, self.format(record))
+
+
+@contextmanager
+def _configure_cli_logging(console: _ConsoleOutput):
+    """Temporarily attaches the CLI handler to the sfutils package logger."""
+    pkg_logger = logging.getLogger("sfutils")
+    # Save existing logger configuration to restore on exit
+    prev_handlers = list(pkg_logger.handlers)
+    prev_level = pkg_logger.level
+    prev_propagate = pkg_logger.propagate
+
+    # Route package logs exclusively through the CLI console handler
+    handler = _ConsoleLogHandler(console)
+    pkg_logger.handlers = [handler]
+    pkg_logger.setLevel(logging.INFO)
+    pkg_logger.propagate = False
+    try:
+        yield
+    finally:
+        # Restore previous logger state so repeated invocations do not leak handlers
+        pkg_logger.handlers = prev_handlers
+        pkg_logger.setLevel(prev_level)
+        pkg_logger.propagate = prev_propagate
 
 
 def _confirm_overwrite(target: Path, action_label: str) -> bool:
@@ -31,7 +145,10 @@ def _confirm_overwrite(target: Path, action_label: str) -> bool:
     try:
         response = input(f"Warning: \"{target}\" already exists. Overwrite? (y/n): ")
     except EOFError:
-        print(f"{action_label} cancelled (non-interactive stdin; use --force to overwrite).")
+        print(
+            f"{action_label} cancelled (non-interactive stdin; use --force to overwrite).",
+            file=sys.stderr,
+        )
         return False
     if response.lower() != "y":
         print(f"{action_label} cancelled.")
@@ -69,81 +186,97 @@ def main(argv=None):
     parser = _build_root_parser()
     args = parser.parse_args(argv)
 
-    try:
-        if args.command == "compile":
-            inp = Path(args.input_directory)
+    console = _ConsoleOutput()
 
-            # Determine output file if not specified
-            if args.output_file:
-                out = Path(args.output_file)
-            else:
-                # Read info.json to determine format
-                info_path = inp / "info.json"
-                if not info_path.exists():
-                    raise FileNotFoundError(f"info.json not found in {inp}")
+    with _configure_cli_logging(console):
+        try:
+            if args.command == "compile":
+                inp = Path(args.input_directory)
 
-                with open(info_path, "r", encoding="utf-8") as f:
-                    info = json.load(f)
-
-                # Determine extension based on version
-                version = info.get("version", "2.01")
-                major_version = int(version.split(".")[0])
-                ext = ".sf3" if major_version >= 3 else ".sf2"
-
-                if inp.name not in ("", ".."):
-                    out = inp.parent / f"{inp.name}{ext}"
+                # Determine output file if not specified
+                if args.output_file:
+                    out = Path(args.output_file)
                 else:
-                    resolved = inp.resolve()
-                    out = resolved.parent / f"{resolved.name}{ext}"
+                    # Read info.json to determine format
+                    info_path = inp / "info.json"
+                    if not info_path.exists():
+                        raise FileNotFoundError(f"info.json not found in {inp}")
 
-            # Warn if output file exists (unless --force is used)
-            if out.exists() and not args.force:
-                if not _confirm_overwrite(out, "Compilation"):
-                    return 0
+                    with open(info_path, "r", encoding="utf-8") as f:
+                        info = json.load(f)
 
-            # Validate quality parameter if provided
-            quality = args.quality
-            if quality is not None:
-                if not 0.0 <= quality <= 1.0:
-                    raise ValueError(f"Quality must be between 0.0 and 1.0, got {quality}")
-                # Check if output is SF3
-                if out.suffix.lower() != ".sf3":
-                    print("Warning: --quality option only affects SF3 files. This will be ignored for SF2.")
+                    # Determine extension based on version
+                    version = info.get("version", "2.01")
+                    major_version = int(version.split(".")[0])
+                    ext = ".sf3" if major_version >= 3 else ".sf2"
 
-            # Validate gain parameter if provided
-            gain = args.gain
-            if gain is not None:
-                # Check if output is SF3
-                if out.suffix.lower() != ".sf3":
-                    print("Warning: --gain option only affects SF3 files. This will be ignored for SF2.")
+                    if inp.name not in ("", ".."):
+                        out = inp.parent / f"{inp.name}{ext}"
+                    else:
+                        resolved = inp.resolve()
+                        out = resolved.parent / f"{resolved.name}{ext}"
 
-            compiler = SoundFontCompiler(inp, str(out), quality=quality, gain=gain)
-            compiler.compile()
+                # Warn if output file exists (unless --force is used)
+                if out.exists() and not args.force:
+                    if not _confirm_overwrite(out, "Compilation"):
+                        return 0
 
-        elif args.command == "decompile":
-            sf = Path(args.input_file)
+                # Validate quality parameter if provided
+                quality = args.quality
+                if quality is not None:
+                    if not 0.0 <= quality <= 1.0:
+                        raise ValueError(f"Quality must be between 0.0 and 1.0, got {quality}")
+                    # Check if output is SF3
+                    if out.suffix.lower() != ".sf3":
+                        logger.warning("--quality option only affects SF3 files. This will be ignored for SF2.")
 
-            # Determine output directory if not specified
-            if args.output_directory:
-                outdir = Path(args.output_directory)
+                # Validate gain parameter if provided
+                gain = args.gain
+                if gain is not None:
+                    # Check if output is SF3
+                    if out.suffix.lower() != ".sf3":
+                        logger.warning("--gain option only affects SF3 files. This will be ignored for SF2.")
+
+                compiler = SoundFontCompiler(
+                    inp,
+                    str(out),
+                    quality=quality,
+                    gain=gain,
+                    progress_callback=console.update_progress,
+                )
+                compiler.compile()
+
+            elif args.command == "decompile":
+                sf = Path(args.input_file)
+
+                # Determine output directory if not specified
+                if args.output_directory:
+                    outdir = Path(args.output_directory)
+                else:
+                    # Use the stem of the input file
+                    outdir = sf.with_suffix("")
+
+                # Warn if output directory exists (unless --force is used)
+                if outdir.exists() and not args.force:
+                    if not _confirm_overwrite(outdir, "Decompilation"):
+                        return 0
+
+                decompiler = SoundFontDecompiler(
+                    sf,
+                    outdir,
+                    split_stereo=args.split_stereo,
+                    progress_callback=console.update_progress,
+                )
+                decompiler.decompile()
+
             else:
-                # Use the stem of the input file
-                outdir = sf.with_suffix("")
-
-            # Warn if output directory exists (unless --force is used)
-            if outdir.exists() and not args.force:
-                if not _confirm_overwrite(outdir, "Decompilation"):
-                    return 0
-
-            decompiler = SoundFontDecompiler(sf, outdir, split_stereo=args.split_stereo)
-            decompiler.decompile()
-
-        else:
-            parser.print_help()
-            return 2
-    except Exception as e:
-        print(f"Error: {e}", file=sys.stderr)
-        return 1
+                parser.print_help()
+                return 2
+        except Exception as e:
+            console.write_error(e)
+            return 1
+        finally:
+            console.clear_progress()
 
     return 0
 
