@@ -13,6 +13,7 @@ providing access to preset and instrument definitions, sample data, and metadata
 import logging
 import struct
 
+from .constants import RANGE_GENERATOR_IDS, UNSIGNED_GENERATOR_IDS
 from .riff import read_chunk_header
 
 logger = logging.getLogger(__name__)
@@ -463,7 +464,11 @@ class SoundFontParser:
         generators = []
         # sfGenList = 4 bytes
         for i in range(0, usable_len, 4):
-            oper, amount = struct.unpack("<Hh", data[i:i + 4])
+            oper = struct.unpack_from("<H", data, i)[0]
+            if oper in UNSIGNED_GENERATOR_IDS or oper in RANGE_GENERATOR_IDS:
+                amount = struct.unpack_from("<H", data, i + 2)[0]
+            else:
+                amount = struct.unpack_from("<h", data, i + 2)[0]
             generators.append({"oper": oper, "amount": amount})
         return generators
 

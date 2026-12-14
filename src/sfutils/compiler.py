@@ -24,7 +24,14 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 import numpy as np
 import soundfile as sf
 
-from .constants import AUDIO_EXTENSIONS, GENERATOR_IDS, SF_SAMPLETYPE_VORBIS
+from .constants import (
+    AUDIO_EXTENSIONS,
+    GENERATOR_IDS,
+    INSTRUMENT_ILLEGAL_GENERATOR_IDS,
+    PRESET_ILLEGAL_GENERATOR_IDS,
+    SF_SAMPLETYPE_VORBIS,
+    UNSIGNED_GENERATOR_IDS,
+)
 from .files import scan_project_files
 from .riff import make_chunk, make_list_chunk, make_zstr
 
@@ -997,25 +1004,58 @@ class SoundFontCompiler:
         if count > 0xFFFF:
             raise ValueError(f"Hydra \"{label}\" count ({count}) exceeds 16-bit WORD limit (65535)")
 
+    @staticmethod
+    def _resolve_generator_id(gen_name):
+        """
+        Resolves a generator name to its integer enumerator ID.
+        """
+        gen_id = GENERATOR_IDS.get(gen_name)
+        if gen_id is not None:
+            return gen_id
+        if gen_name.startswith("unknown_"):
+            try:
+                raw_id = int(gen_name[len("unknown_"):])
+                if 0 <= raw_id <= 0xFFFF:
+                    return raw_id
+            except ValueError:
+                pass
+        raise ValueError(f"Unknown generator name: \"{gen_name}\"")
+
+    @staticmethod
+    def _pack_generator(gen_id, gen_value):
+        """
+        Packs a generator record according to its value type.
+        """
+        if gen_id in UNSIGNED_GENERATOR_IDS:
+            return struct.pack("<HH", gen_id, gen_value)
+        return struct.pack("<Hh", gen_id, gen_value)
+
+    @staticmethod
+    def _pack_range_generator(gen_id, range_str):
+        """
+        Packs a range generator as two unsigned bytes.
+        """
+        lo, hi = map(int, range_str.split("-"))
+        return struct.pack("<HBB", gen_id, lo, hi)
+
     def _add_instrument_generators(self, igen_data, generators, sample_name_to_id):
         """
         Adds instrument generators.
         """
         # keyRange and velRange first
         if "keyRange" in generators:
-            lo, hi = map(int, generators["keyRange"].split("-"))
-            igen_data.append(struct.pack("<Hh", 43, lo | (hi << 8)))
+            igen_data.append(self._pack_range_generator(43, generators["keyRange"]))
         if "velRange" in generators:
-            lo, hi = map(int, generators["velRange"].split("-"))
-            igen_data.append(struct.pack("<Hh", 44, lo | (hi << 8)))
+            igen_data.append(self._pack_range_generator(44, generators["velRange"]))
 
         # Other generators
         for gen_name, gen_value in generators.items():
-            if gen_name in ["keyRange", "velRange", "sample"]:
+            if gen_name in ["keyRange", "velRange", "sample", "sample_channel"]:
                 continue
-            gen_id = GENERATOR_IDS.get(gen_name)
-            if gen_id is not None:
-                igen_data.append(struct.pack("<Hh", gen_id, gen_value))
+            gen_id = self._resolve_generator_id(gen_name)
+            if gen_id in INSTRUMENT_ILLEGAL_GENERATOR_IDS:
+                logger.warning("Generator \"%s\" (id=%d) is not valid at the instrument level.", gen_name, gen_id)
+            igen_data.append(self._pack_generator(gen_id, gen_value))
 
         # sample (formerly sampleID) last
         if "sample" in generators:
@@ -1023,7 +1063,7 @@ class SoundFontCompiler:
             sample_channel = generators.get("sample_channel")
             key = (sample_name, sample_channel) if sample_channel else sample_name
             sample_id = sample_name_to_id.get(key, 0)
-            igen_data.append(struct.pack("<Hh", 53, sample_id))
+            igen_data.append(struct.pack("<HH", 53, sample_id))
 
     def _build_presets_chunk(self):
         """
@@ -1087,19 +1127,18 @@ class SoundFontCompiler:
         """
         # keyRange and velRange first
         if "keyRange" in generators:
-            lo, hi = map(int, generators["keyRange"].split("-"))
-            pgen_data.append(struct.pack("<Hh", 43, lo | (hi << 8)))
+            pgen_data.append(self._pack_range_generator(43, generators["keyRange"]))
         if "velRange" in generators:
-            lo, hi = map(int, generators["velRange"].split("-"))
-            pgen_data.append(struct.pack("<Hh", 44, lo | (hi << 8)))
+            pgen_data.append(self._pack_range_generator(44, generators["velRange"]))
 
         # Other generators
         for gen_name, gen_value in generators.items():
             if gen_name in ["keyRange", "velRange", "instrument"]:
                 continue
-            gen_id = GENERATOR_IDS.get(gen_name)
-            if gen_id is not None:
-                pgen_data.append(struct.pack("<Hh", gen_id, gen_value))
+            gen_id = self._resolve_generator_id(gen_name)
+            if gen_id in PRESET_ILLEGAL_GENERATOR_IDS:
+                logger.warning("Generator \"%s\" (id=%d) is not valid at the preset level.", gen_name, gen_id)
+            pgen_data.append(self._pack_generator(gen_id, gen_value))
 
         # instrument last
         if "instrument" in generators:
@@ -1107,4 +1146,4 @@ class SoundFontCompiler:
             inst_id = inst_name_to_id.get(inst_ref, 0)
             if inst_id == 0 and inst_ref not in inst_name_to_id:
                 logger.warning("Instrument \"%s\" not found in mapping.", inst_ref)
-            pgen_data.append(struct.pack("<Hh", 41, inst_id))
+            pgen_data.append(struct.pack("<HH", 41, inst_id))

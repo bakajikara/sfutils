@@ -57,3 +57,85 @@ def test_pdta_terminal_records_parsed_by_position(tmp_path):
     out_dir = tmp_path / "out"
     SoundFontDecompiler(sf_path, out_dir).decompile()
     assert (out_dir / "presets" / "000-001_.json").exists()
+
+
+def test_unsigned_generator_amount_above_32767(tmp_path):
+    """sampleID, instrument, and sampleModes pack and unpack as unsigned 16-bit integers."""
+    from sfutils import SoundFontCompiler
+
+    sf_path = tmp_path / "high_id.sf2"
+    sf_path.write_bytes(build_sf_bytes(
+        phdr_records=[pack_phdr("P", 0, 0, 0)],
+        pbag_records=[pack_bag(0, 0)],
+        pgen_records=[pack_gen(41, 40000, unsigned=True)],
+        inst_records=[pack_inst("I", 0)],
+        ibag_records=[pack_bag(0, 0)],
+        igen_records=[
+            pack_gen(54, 40001, unsigned=True),
+            pack_gen(53, 40002, unsigned=True),
+        ],
+        shdr_records=[pack_shdr("S", 0, 0, 0, 0, 44100, 60, 0, 0, 1)],
+    ))
+
+    parser = SoundFontParser(sf_path)
+    parser.parse()
+    assert parser.get_preset_generators()[0]["amount"] == 40000
+    assert parser.get_instrument_generators()[0]["amount"] == 40001
+    assert parser.get_instrument_generators()[1]["amount"] == 40002
+    assert SoundFontCompiler._pack_generator(54, 40001) == pack_gen(54, 40001, unsigned=True)
+
+
+def test_generator_ordering_and_unknown_roundtrip_and_typo_error(tmp_path):
+    """Misplaced range and trailing generators are ignored; unknown_<id> roundtrips; typos error."""
+    import json
+    from sfutils import SoundFontCompiler
+
+    pcm = make_sine_pcm16(64)
+    smpl = pcm.tobytes() + b"\x00" * (46 * 2)
+
+    sf_path = tmp_path / "gen_order.sf2"
+    sf_path.write_bytes(build_sf_bytes(
+        smpl_bytes=smpl,
+        phdr_records=[pack_phdr("P", 0, 0, 0)],
+        pbag_records=[pack_bag(0, 0)],
+        pgen_records=[
+            pack_gen(17, 100),
+            pack_gen(43, 10 | (50 << 8), unsigned=True),
+            pack_gen(41, 0, unsigned=True),
+            pack_gen(48, 200),
+        ],
+        inst_records=[pack_inst("I", 0)],
+        ibag_records=[pack_bag(0, 0)],
+        igen_records=[
+            pack_gen(43, 0 | (127 << 8), unsigned=True),
+            pack_gen(99, 1234),
+            pack_gen(53, 0, unsigned=True),
+            pack_gen(17, -500),
+        ],
+        shdr_records=[pack_shdr("S", 0, 64, 0, 0, 44100, 60, 0, 0, 1)],
+    ))
+
+    out_dir = tmp_path / "decompiled"
+    SoundFontDecompiler(sf_path, out_dir).decompile()
+
+    p_gens = json.loads((out_dir / "presets" / "000-000_P.json").read_text(encoding="utf-8"))["zones"][0]["generators"]
+    assert "keyRange" not in p_gens
+    assert "initialAttenuation" not in p_gens
+    assert p_gens["pan"] == 100
+
+    inst_json = json.loads((out_dir / "instruments" / "I.json").read_text(encoding="utf-8"))
+    i_gens = inst_json["zones"][0]["generators"]
+    assert "pan" not in i_gens
+    assert i_gens["unknown_99"] == 1234
+
+    rebuilt = tmp_path / "rebuilt.sf2"
+    SoundFontCompiler(out_dir, str(rebuilt)).compile()
+    p2 = SoundFontParser(rebuilt)
+    p2.parse()
+    zone_gens = p2.get_instrument_zones(0)[0]["generators"]
+    assert any(g["oper"] == 99 and g["amount"] == 1234 for g in zone_gens)
+
+    inst_json["zones"][0]["generators"]["atackVolEnv"] = -5000
+    (out_dir / "instruments" / "I.json").write_text(json.dumps(inst_json), encoding="utf-8")
+    with pytest.raises(ValueError, match="Unknown generator name"):
+        SoundFontCompiler(out_dir, str(tmp_path / "typo.sf2")).compile()
