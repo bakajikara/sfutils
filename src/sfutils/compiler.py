@@ -435,16 +435,39 @@ class SoundFontCompiler(ABC):
         pass
 
     @abstractmethod
-    def _calculate_sample_positions(self, sample, current_offset, data_length):
+    def _calculate_sample_positions(self, sample, current_offset, data_length, num_samples):
         """
-        Calculates absolute sample positions in the smpl chunk.
+        Calculates sample positions in the smpl chunk.
 
         Args:
             sample: The sample dictionary to update.
-            current_offset: The current byte offset in the smpl chunk.
+            current_offset: The current offset in sample units for SF2 or bytes for SF3.
             data_length: The length of the audio data in bytes.
+            num_samples: Number of audio frames.
         """
         pass
+
+    @staticmethod
+    def _validate_loop_points(sample, num_samples):
+        """
+        Validates relative loop positions against sample length, resetting invalid values to 0.
+        """
+        start_loop = sample.get("start_loop", 0)
+        end_loop = sample.get("end_loop", 0)
+        sample_name = sample.get("sample_name", "unknown")
+
+        if start_loop < 0 or start_loop > num_samples:
+            print(f"  Warning: Invalid loop point in sample \"{sample_name}\" (start_loop={start_loop}, sample_length={num_samples}). Resetting to 0.")
+            start_loop = 0
+        if end_loop < 0 or end_loop > num_samples:
+            print(f"  Warning: Invalid loop point in sample \"{sample_name}\" (end_loop={end_loop}, sample_length={num_samples}). Resetting to 0.")
+            end_loop = 0
+        if start_loop > end_loop:
+            print(f"  Warning: Reversed loop points in sample \"{sample_name}\" (start_loop={start_loop} > end_loop={end_loop}). Resetting to 0.")
+            start_loop = 0
+            end_loop = 0
+
+        return start_loop, end_loop
 
     def _load_instruments(self):
         """
@@ -696,7 +719,7 @@ class SoundFontCompiler(ABC):
             smpl_data, sm24_data, sample_rate, num_samples = audio_cache[idx]
 
             sample["_sample_rate"] = sample_rate
-            self._calculate_sample_positions(sample, current_offset, len(smpl_data))
+            self._calculate_sample_positions(sample, current_offset, len(smpl_data), num_samples)
 
             all_smpl_data_parts.append(smpl_data)
             all_smpl_data_parts.append(smpl_padding)
@@ -1034,7 +1057,7 @@ class _SF2Compiler(SoundFontCompiler):
         except Exception as e:
             raise ValueError(f"Failed to read audio file {audio_path}: {e}")
 
-    def _calculate_sample_positions(self, sample, current_offset, data_length):
+    def _calculate_sample_positions(self, sample, current_offset, data_length, num_samples):
         """
         Calculates absolute sample positions for SF2.
 
@@ -1045,36 +1068,14 @@ class _SF2Compiler(SoundFontCompiler):
             sample: The sample dictionary to update.
             current_offset: The current offset in sample units.
             data_length: The length of the audio data in bytes.
+            num_samples: Number of audio frames.
         """
-        # Calculate sample length from data_length (16-bit samples = 2 bytes per sample)
-        num_samples = data_length // 2
-
         # Use absolute positions calculated from current offset
         sample["_absolute_start"] = current_offset
         sample["_absolute_end"] = current_offset + num_samples
 
         # Validate loop positions against sample length
-        start_loop = sample["start_loop"]
-        end_loop = sample["end_loop"]
-
-        # Check if loop points are within the sample range and start_loop <= end_loop
-        if start_loop < 0 or start_loop > num_samples:
-            # Invalid start loop point
-            sample_name = sample.get("sample_name", "unknown")
-            print(f"  Warning: Invalid loop point in sample '{sample_name}' (start_loop={start_loop}, sample_length={num_samples}). Resetting to 0.")
-            start_loop = 0
-        if end_loop < 0 or end_loop > num_samples:
-            # Invalid end loop point
-            sample_name = sample.get("sample_name", "unknown")
-            print(f"  Warning: Invalid loop point in sample '{sample_name}' (end_loop={end_loop}, sample_length={num_samples}). Resetting to 0.")
-            end_loop = 0
-        if start_loop > end_loop:
-            # Reversed loop points
-            sample_name = sample.get("sample_name", "unknown")
-            print(f"  Warning: Reversed loop points in sample '{sample_name}' (start_loop={start_loop} > end_loop={end_loop}). Resetting to 0.")
-            start_loop = 0
-            end_loop = 0
-
+        start_loop, end_loop = self._validate_loop_points(sample, num_samples)
         sample["_absolute_start_loop"] = current_offset + start_loop
         sample["_absolute_end_loop"] = current_offset + end_loop
 
@@ -1213,24 +1214,27 @@ class _SF3Compiler(SoundFontCompiler):
         except Exception as e:
             raise ValueError(f"Failed to read audio file {audio_path}: {e}")
 
-    def _calculate_sample_positions(self, sample, current_offset, data_length):
+    def _calculate_sample_positions(self, sample, current_offset, data_length, num_samples):
         """
-        Calculates absolute sample positions for SF3.
+        Calculates absolute sample positions for SF3 and validates relative loop points.
 
         SF3 uses byte offsets for start/end positions.
-        Loop positions are relative to the sample start (already stored in metadata).
+        Loop positions are relative to the sample start in sample frames.
 
         Args:
             sample: The sample dictionary to update.
             current_offset: The current offset in bytes.
             data_length: The length of the audio data in bytes.
+            num_samples: Number of decoded audio frames.
         """
         # SF3: start and end are absolute byte offsets in smpl chunk
         sample["_absolute_start"] = current_offset
         sample["_absolute_end"] = current_offset + data_length
 
-        # Loop positions remain as-is (relative to sample start)
-        # They are already stored in the metadata and will be used directly
+        # Validate relative loop positions against decoded sample length
+        start_loop, end_loop = self._validate_loop_points(sample, num_samples)
+        sample["start_loop"] = start_loop
+        sample["end_loop"] = end_loop
 
     def _encode_to_ogg_vorbis(self, audio_path, channel=None):
         """

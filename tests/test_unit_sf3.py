@@ -104,3 +104,25 @@ def test_sf3_oga_passthrough(tmp_path):
     parser.parse()
     shdr = parser.get_sample_headers()[0]
     assert parser.smpl_data[shdr["start"]:shdr["end"]] == mono_ogg
+
+
+def test_sf3_invalid_loop_points_reset_on_compile(tmp_path):
+    """Out-of-range SF3 loop points reset to 0 during compilation."""
+    mono_ogg = make_ogg_bytes(tmp_path, "mono_src.ogg", num_samples=1024)
+    src_dir = write_sf_project(
+        tmp_path / "loop_dir",
+        version="3.01",
+        bank_name="LoopTest",
+        sample_name="Tone",
+        audio_ext=".ogg",
+        audio_bytes=mono_ogg,
+        start_loop=-50,
+        end_loop=999999,
+    )
+
+    out_sf3 = tmp_path / "compiled.sf3"
+    SoundFontCompiler(src_dir, str(out_sf3)).compile()
+    p_out = SoundFontParser(out_sf3)
+    p_out.parse()
+    shdr = p_out.get_sample_headers()[0]
+    assert shdr["start_loop"] == 0 and shdr["end_loop"] == 0
