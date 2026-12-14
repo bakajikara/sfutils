@@ -139,3 +139,52 @@ def test_generator_ordering_and_unknown_roundtrip_and_typo_error(tmp_path):
     (out_dir / "instruments" / "I.json").write_text(json.dumps(inst_json), encoding="utf-8")
     with pytest.raises(ValueError, match="Unknown generator name"):
         SoundFontCompiler(out_dir, str(tmp_path / "typo.sf2")).compile()
+
+
+def test_info_irom_iver_extra_and_length_validation(tmp_path):
+    """irom, binary iver, and extra INFO chunks roundtrip and oversized strings fail."""
+    import json
+    import struct
+    from sfutils import SoundFontCompiler
+    from sfutils.riff import make_zstr
+
+    pcm = make_sine_pcm16(64)
+    smpl = pcm.tobytes() + b"\x00" * (46 * 2)
+
+    sf_path = tmp_path / "info_full.sf2"
+    sf_path.write_bytes(build_sf_bytes(
+        smpl_bytes=smpl,
+        extra_info_chunks=[
+            (b"irom", make_zstr("1MGM")),
+            (b"iver", struct.pack("<HH", 2, 8)),
+            (b"IART", make_zstr("Custom Artist")),
+        ],
+        phdr_records=[pack_phdr("P", 0, 0, 0)],
+        pbag_records=[pack_bag(0, 0)],
+        pgen_records=[pack_gen(41, 0, unsigned=True)],
+        inst_records=[pack_inst("I", 0)],
+        ibag_records=[pack_bag(0, 0)],
+        igen_records=[pack_gen(53, 0, unsigned=True)],
+        shdr_records=[pack_shdr("S", 0, 64, 0, 0, 44100, 60, 0, 0, 1)],
+    ))
+
+    out_dir = tmp_path / "decompiled"
+    SoundFontDecompiler(sf_path, out_dir).decompile()
+
+    info = json.loads((out_dir / "info.json").read_text(encoding="utf-8"))
+    assert info["rom_name"] == "1MGM"
+    assert info["rom_version"] == "2.08"
+    assert info["IART"] == "Custom Artist"
+
+    rebuilt = tmp_path / "rebuilt.sf2"
+    SoundFontCompiler(out_dir, str(rebuilt)).compile()
+    p2 = SoundFontParser(rebuilt)
+    p2.parse()
+    assert p2.info_data["rom_name"] == "1MGM"
+    assert p2.info_data["rom_version"] == "2.08"
+    assert p2.info_data["IART"] == "Custom Artist"
+
+    info["bank_name"] = "A" * 260
+    (out_dir / "info.json").write_text(json.dumps(info), encoding="utf-8")
+    with pytest.raises(ValueError, match="exceeds max length"):
+        SoundFontCompiler(out_dir, str(tmp_path / "too_long.sf2")).compile()

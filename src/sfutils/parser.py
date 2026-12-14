@@ -236,8 +236,18 @@ class SoundFontParser:
         """
         if sub_id == b"ifil":
             # Version info
+            if len(data) != 4:
+                logger.warning("Ignoring invalid \"ifil\" chunk size (%d bytes; expected 4).", len(data))
+                return
             major, minor = struct.unpack("<HH", data)
             self.info_data["version"] = f"{major}.{minor:02d}"
+        elif sub_id == b"iver":
+            # ROM version info
+            if len(data) != 4:
+                logger.warning("Ignoring invalid \"iver\" chunk size (%d bytes; expected 4).", len(data))
+                return
+            major, minor = struct.unpack("<HH", data)
+            self.info_data["rom_version"] = f"{major}.{minor:02d}"
         else:
             key = _truncate_at_null(sub_id.decode("ascii", errors="ignore"))
             value = _truncate_at_null(data.decode("ascii", errors="ignore"))
@@ -245,6 +255,8 @@ class SoundFontParser:
                 self.info_data["sound_engine"] = value
             elif key == "INAM":
                 self.info_data["bank_name"] = value
+            elif key == "irom":
+                self.info_data["rom_name"] = value
             elif key == "ICOP":
                 self.info_data["copyright"] = value
             elif key == "ICMT":
@@ -259,7 +271,7 @@ class SoundFontParser:
                 self.info_data["product"] = value
             else:
                 # Other INFO chunks
-                self.info_data[key.lower()] = value
+                self.info_data[key] = value
 
     def _parse_sdta_list(self, size):
         """
