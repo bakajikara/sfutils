@@ -158,25 +158,25 @@ def _confirm_overwrite(target: Path, action_label: str) -> bool:
 
 
 def _build_root_parser():
-    p = argparse.ArgumentParser(prog="sfutils", description="sfutils command-line tool")
-    sub = p.add_subparsers(dest="command", required=True)
+    parser = argparse.ArgumentParser(prog="sfutils", description="sfutils command-line tool")
+    subparsers = parser.add_subparsers(dest="command", required=True)
 
-    c_compile = sub.add_parser("compile", help="Compile a directory into a SoundFont file")
-    c_compile.add_argument("input_directory", help="Input directory with info.json, samples/, instruments/, presets/")
-    c_compile.add_argument("output_file", nargs="?", help="Output SoundFont file path (default: <input_dir_name>.sf2 or .sf3 based on info.json)")
-    c_compile.add_argument("-f", "--force", action="store_true", help="Force overwrite without confirmation")
-    c_compile.add_argument("--quiet", action="store_true", help="Suppress informational and progress output")
-    c_compile.add_argument("-q", "--quality", type=float, metavar="QUALITY", help="Ogg Vorbis quality for SF3 (0.0-1.0, default: 0.8)")
-    c_compile.add_argument("-g", "--gain", type=float, metavar="DB", help="Gain in dB to apply to samples for SF3 (e.g., -1 for 1dB reduction, default: 0.0)")
+    compile_parser = subparsers.add_parser("compile", help="Compile a directory into a SoundFont file")
+    compile_parser.add_argument("input_directory", help="Input directory with info.json, samples/, instruments/, presets/")
+    compile_parser.add_argument("output_file", nargs="?", help="Output SoundFont file path (default: <input_dir_name>.sf2 or .sf3 based on info.json)")
+    compile_parser.add_argument("-f", "--force", action="store_true", help="Force overwrite without confirmation")
+    compile_parser.add_argument("--quiet", action="store_true", help="Suppress informational and progress output")
+    compile_parser.add_argument("-q", "--quality", type=float, metavar="QUALITY", help="Ogg Vorbis quality for SF3 (0.0-1.0, default: 0.8)")
+    compile_parser.add_argument("-g", "--gain", type=float, metavar="DB", help="Gain in dB to apply to samples for SF3 (e.g., -1 for 1dB reduction, default: 0.0)")
 
-    c_decompile = sub.add_parser("decompile", help="Decompile a SoundFont file into a directory")
-    c_decompile.add_argument("input_file", help="Input SoundFont file path")
-    c_decompile.add_argument("output_directory", nargs="?", help="Output directory to create (default: same name as input file)")
-    c_decompile.add_argument("-f", "--force", action="store_true", help="Force overwrite without confirmation")
-    c_decompile.add_argument("--quiet", action="store_true", help="Suppress informational and progress output")
-    c_decompile.add_argument("-s", "--split-stereo", action="store_true", help="Output stereo samples as separate left and right channel files for SF2. SF3 always splits them.")
+    decompile_parser = subparsers.add_parser("decompile", help="Decompile a SoundFont file into a directory")
+    decompile_parser.add_argument("input_file", help="Input SoundFont file path")
+    decompile_parser.add_argument("output_directory", nargs="?", help="Output directory to create (default: same name as input file)")
+    decompile_parser.add_argument("-f", "--force", action="store_true", help="Force overwrite without confirmation")
+    decompile_parser.add_argument("--quiet", action="store_true", help="Suppress informational and progress output")
+    decompile_parser.add_argument("-s", "--split-stereo", action="store_true", help="Output stereo samples as separate left and right channel files for SF2. SF3 always splits them.")
 
-    return p
+    return parser
 
 
 def main(argv=None):
@@ -195,16 +195,16 @@ def main(argv=None):
     with _configure_cli_logging(console, quiet=quiet):
         try:
             if args.command == "compile":
-                inp = Path(args.input_directory)
+                input_dir = Path(args.input_directory)
 
                 # Determine output file if not specified
                 if args.output_file:
-                    out = Path(args.output_file)
+                    output_sf = Path(args.output_file)
                 else:
                     # Read info.json to determine format
-                    info_path = inp / "info.json"
+                    info_path = input_dir / "info.json"
                     if not info_path.exists():
-                        raise FileNotFoundError(f"info.json not found in {inp}")
+                        raise FileNotFoundError(f"info.json not found in {input_dir}")
 
                     with open(info_path, "r", encoding="utf-8") as f:
                         info = json.load(f)
@@ -214,15 +214,15 @@ def main(argv=None):
                     major_version = int(version.split(".")[0])
                     ext = ".sf3" if major_version >= 3 else ".sf2"
 
-                    if inp.name not in ("", ".."):
-                        out = inp.parent / f"{inp.name}{ext}"
+                    if input_dir.name not in ("", ".."):
+                        output_sf = input_dir.parent / f"{input_dir.name}{ext}"
                     else:
-                        resolved = inp.resolve()
-                        out = resolved.parent / f"{resolved.name}{ext}"
+                        resolved = input_dir.resolve()
+                        output_sf = resolved.parent / f"{resolved.name}{ext}"
 
                 # Warn if output file exists (unless --force is used)
-                if out.exists() and not args.force:
-                    if not _confirm_overwrite(out, "Compilation"):
+                if output_sf.exists() and not args.force:
+                    if not _confirm_overwrite(output_sf, "Compilation"):
                         return 0
 
                 # Validate quality parameter if provided
@@ -231,19 +231,19 @@ def main(argv=None):
                     if not 0.0 <= quality <= 1.0:
                         raise ValueError(f"Quality must be between 0.0 and 1.0, got {quality}")
                     # Check if output is SF3
-                    if out.suffix.lower() != ".sf3":
+                    if output_sf.suffix.lower() != ".sf3":
                         logger.warning("--quality option only affects SF3 files. This will be ignored for SF2.")
 
                 # Validate gain parameter if provided
                 gain = args.gain
                 if gain is not None:
                     # Check if output is SF3
-                    if out.suffix.lower() != ".sf3":
+                    if output_sf.suffix.lower() != ".sf3":
                         logger.warning("--gain option only affects SF3 files. This will be ignored for SF2.")
 
                 compiler = SoundFontCompiler(
-                    inp,
-                    str(out),
+                    input_dir,
+                    str(output_sf),
                     quality=quality,
                     gain=gain,
                     progress_callback=console.update_progress,
@@ -251,23 +251,23 @@ def main(argv=None):
                 compiler.compile()
 
             elif args.command == "decompile":
-                sf = Path(args.input_file)
+                input_sf = Path(args.input_file)
 
                 # Determine output directory if not specified
                 if args.output_directory:
-                    outdir = Path(args.output_directory)
+                    output_dir = Path(args.output_directory)
                 else:
                     # Use the stem of the input file
-                    outdir = sf.with_suffix("")
+                    output_dir = input_sf.with_suffix("")
 
                 # Warn if output directory exists (unless --force is used)
-                if outdir.exists() and not args.force:
-                    if not _confirm_overwrite(outdir, "Decompilation"):
+                if output_dir.exists() and not args.force:
+                    if not _confirm_overwrite(output_dir, "Decompilation"):
                         return 0
 
                 decompiler = SoundFontDecompiler(
-                    sf,
-                    outdir,
+                    input_sf,
+                    output_dir,
                     split_stereo=args.split_stereo,
                     progress_callback=console.update_progress,
                 )
