@@ -62,6 +62,8 @@ class SoundFontParser:
         self._instrument_generators = None
         self._preset_modulators = None
         self._instrument_modulators = None
+        self._preset_terminal_bag_ndx = None
+        self._instrument_terminal_bag_ndx = None
 
     def get_version(self):
         """
@@ -308,25 +310,38 @@ class SoundFontParser:
             if sub_size % 2:
                 self._skip_pad_byte(chunk_end, sub_id_str)
 
-    def _get_pdta_records(self, chunk_name, record_size, terminator):
+    def _get_aligned_chunk_length(self, chunk_name, data, record_size):
         """
-        Gets records from a pdta sub-chunk.
+        Returns the chunk byte length aligned to record_size, warning on trailing bytes.
+        """
+        remainder = len(data) % record_size
+        if remainder != 0:
+            logger.warning(
+                "\"%s\" chunk size (%d) is not a multiple of %d; ignoring %d trailing byte(s).",
+                chunk_name,
+                len(data),
+                record_size,
+                remainder,
+            )
+        return len(data) - remainder
+
+    def _get_pdta_records(self, chunk_name, record_size):
+        """
+        Gets data records and the terminal record from a pdta sub-chunk.
         """
         data = self.pdta.get(chunk_name, b"")
-        records = []
-        for i in range(0, len(data), record_size):
-            if i + record_size > len(data):
-                break
-            chunk = data[i:i + record_size]
-            name_bytes = chunk[0:20]
-            # Skip terminator record (either standard terminator or empty name)
-            if name_bytes.startswith(terminator):
-                break
-            # Also check for empty/null-only name (sf3convert compatibility)
-            if name_bytes.rstrip(b'\x00') == b'':
-                break
-            records.append(chunk)
-        return records
+        usable_len = self._get_aligned_chunk_length(chunk_name, data, record_size)
+        num_records = usable_len // record_size
+        if num_records == 0:
+            return [], None
+
+        # The final record in phdr/inst/shdr is always the terminal record
+        records = [
+            data[i * record_size:(i + 1) * record_size]
+            for i in range(num_records - 1)
+        ]
+        terminal = data[(num_records - 1) * record_size:num_records * record_size]
+        return records, terminal
 
     def get_preset_headers(self):
         """
@@ -336,7 +351,7 @@ class SoundFontParser:
             return self._preset_headers
 
         # sfPresetHeader = 38 bytes
-        records = self._get_pdta_records("phdr", 38, b"EOP")
+        records, terminal = self._get_pdta_records("phdr", 38)
         headers = []
         for r in records:
             name = _truncate_at_null(r[0:20].decode("ascii", errors="ignore"))
@@ -350,6 +365,8 @@ class SoundFontParser:
                 "genre": values[4],
                 "morphology": values[5]
             })
+        if terminal is not None:
+            self._preset_terminal_bag_ndx = struct.unpack("<H", terminal[24:26])[0]
         self._preset_headers = headers
         return self._preset_headers
 
@@ -361,12 +378,14 @@ class SoundFontParser:
             return self._instrument_headers
 
         # sfInst = 22 bytes
-        records = self._get_pdta_records("inst", 22, b"EOI")
+        records, terminal = self._get_pdta_records("inst", 22)
         headers = []
         for r in records:
             name = _truncate_at_null(r[0:20].decode("ascii", errors="ignore"))
             bag_ndx = struct.unpack("<H", r[20:22])[0]
             headers.append({"name": name, "bag_ndx": bag_ndx})
+        if terminal is not None:
+            self._instrument_terminal_bag_ndx = struct.unpack("<H", terminal[20:22])[0]
         self._instrument_headers = headers
         return self._instrument_headers
 
@@ -378,7 +397,7 @@ class SoundFontParser:
             return self._sample_headers
 
         # sfSample = 46 bytes
-        records = self._get_pdta_records("shdr", 46, b"EOS")
+        records, _ = self._get_pdta_records("shdr", 46)
         headers = []
         for r in records:
             name = _truncate_at_null(r[0:20].decode("ascii", errors="ignore"))
@@ -415,11 +434,10 @@ class SoundFontParser:
         Gets bags (zones).
         """
         data = self.pdta.get(chunk_name, b"")
+        usable_len = self._get_aligned_chunk_length(chunk_name, data, 4)
         bags = []
         # sfPresetBag / sfInstBag = 4 bytes
-        for i in range(0, len(data), 4):
-            if i + 4 > len(data):
-                break
+        for i in range(0, usable_len, 4):
             gen_ndx, mod_ndx = struct.unpack("<HH", data[i:i + 4])
             bags.append({"gen_ndx": gen_ndx, "mod_ndx": mod_ndx})
         return bags
@@ -441,11 +459,10 @@ class SoundFontParser:
         Gets generators.
         """
         data = self.pdta.get(chunk_name, b"")
+        usable_len = self._get_aligned_chunk_length(chunk_name, data, 4)
         generators = []
         # sfGenList = 4 bytes
-        for i in range(0, len(data), 4):
-            if i + 4 > len(data):
-                break
+        for i in range(0, usable_len, 4):
             oper, amount = struct.unpack("<Hh", data[i:i + 4])
             generators.append({"oper": oper, "amount": amount})
         return generators
@@ -467,11 +484,10 @@ class SoundFontParser:
         Gets modulators.
         """
         data = self.pdta.get(chunk_name, b"")
+        usable_len = self._get_aligned_chunk_length(chunk_name, data, 10)
         modulators = []
         # sfModList = 10 bytes
-        for i in range(0, len(data), 10):
-            if i + 10 > len(data):
-                break
+        for i in range(0, usable_len, 10):
             values = struct.unpack("<HHhHH", data[i:i + 10])
             modulators.append({
                 "src_oper": values[0],
@@ -486,46 +502,80 @@ class SoundFontParser:
         """
         Gets all zones for a given preset index, with raw generator/modulator data.
         """
+        headers = self.get_preset_headers()
         return self._get_zones(
             header_idx=preset_idx,
-            headers=self.get_preset_headers(),
+            headers=headers,
             bags=self.get_preset_bags(),
             mods=self.get_preset_modulators(),
-            gens=self.get_preset_generators()
+            gens=self.get_preset_generators(),
+            terminal_bag_ndx=self._preset_terminal_bag_ndx
         )
 
     def get_instrument_zones(self, inst_idx):
         """
         Gets all zones for a given instrument index, with raw generator/modulator data.
         """
+        headers = self.get_instrument_headers()
         return self._get_zones(
             header_idx=inst_idx,
-            headers=self.get_instrument_headers(),
+            headers=headers,
             bags=self.get_instrument_bags(),
             mods=self.get_instrument_modulators(),
-            gens=self.get_instrument_generators()
+            gens=self.get_instrument_generators(),
+            terminal_bag_ndx=self._instrument_terminal_bag_ndx
         )
 
-    def _get_zones(self, header_idx, headers, bags, gens, mods):
+    def _get_zones(self, header_idx, headers, bags, gens, mods, terminal_bag_ndx=None):
         """
         Gets zones for an instrument or preset, returning raw generator and modulator records.
         """
         # Determine the bag range for the given header index
         bag_start = headers[header_idx]["bag_ndx"]
         is_last_header = (header_idx + 1) >= len(headers)
-        bag_end = len(bags) - 1 if is_last_header else headers[header_idx + 1]["bag_ndx"]
+        max_bag_end = max(0, len(bags) - 1)
+        if is_last_header:
+            bag_end = terminal_bag_ndx if terminal_bag_ndx is not None else max_bag_end
+        else:
+            bag_end = headers[header_idx + 1]["bag_ndx"]
+
+        # Clamp out-of-range or non-monotonic bag indices
+        if bag_start > max_bag_end:
+            logger.warning("bag_start (%d) exceeds available bags (%d); clamping.", bag_start, max_bag_end)
+            bag_start = max_bag_end
+        if bag_end > max_bag_end:
+            logger.warning("bag_end (%d) exceeds available bags (%d); clamping.", bag_end, max_bag_end)
+            bag_end = max_bag_end
+        if bag_end < bag_start:
+            logger.warning("Non-monotonic bag index (start=%d, end=%d); skipping zones.", bag_start, bag_end)
+            bag_end = bag_start
+
+        max_gen_end = max(0, len(gens) - 1)
+        max_mod_end = max(0, len(mods) - 1)
 
         zones = []
         for bag_idx in range(bag_start, bag_end):
-            if bag_idx >= len(bags):
-                break
             bag = bags[bag_idx]
 
             # Determine the generator and modulator ranges
             gen_start, mod_start = bag["gen_ndx"], bag["mod_ndx"]
             is_last_bag = (bag_idx + 1) >= len(bags)
-            gen_end = len(gens) if is_last_bag else bags[bag_idx + 1]["gen_ndx"]
-            mod_end = len(mods) if is_last_bag else bags[bag_idx + 1]["mod_ndx"]
+            gen_end = max_gen_end if is_last_bag else bags[bag_idx + 1]["gen_ndx"]
+            mod_end = max_mod_end if is_last_bag else bags[bag_idx + 1]["mod_ndx"]
+
+            # Clamp generator and modulator indices to valid data bounds
+            if gen_end > max_gen_end:
+                logger.warning("gen_end (%d) at bag %d exceeds available generators (%d); clamping.", gen_end, bag_idx, max_gen_end)
+                gen_end = max_gen_end
+            if gen_end < gen_start:
+                logger.warning("Non-monotonic gen index at bag %d (start=%d, end=%d); clamping.", bag_idx, gen_start, gen_end)
+                gen_end = gen_start
+            if mod_end > max_mod_end:
+                logger.warning("mod_end (%d) at bag %d exceeds available modulators (%d); clamping.", mod_end, bag_idx, max_mod_end)
+                mod_end = max_mod_end
+            if mod_end < mod_start:
+                logger.warning("Non-monotonic mod index at bag %d (start=%d, end=%d); clamping.", bag_idx, mod_start, mod_end)
+                mod_end = mod_start
 
             # Extract raw generator and modulator records
             generators = gens[gen_start:gen_end]

@@ -287,7 +287,7 @@ class SoundFontDecompiler:
         basename_counts = {}
 
         for idx, header in enumerate(sample_headers):
-            if idx in processed or not any(header.values()):
+            if idx in processed:
                 continue
 
             # sample_type: 1=mono, 2=right, 4=left, 8=linked, 0x8000+N=ROM
@@ -657,9 +657,6 @@ class SoundFontDecompiler:
         inst_headers = self.parser.get_instrument_headers()
         sample_headers = self.parser.get_sample_headers()
         for idx, inst in enumerate(inst_headers):
-            if not any(inst.values()):
-                continue
-
             raw_zones = self.parser.get_instrument_zones(idx)
             translated_zones = []
             for zone in raw_zones:
@@ -692,9 +689,6 @@ class SoundFontDecompiler:
         preset_headers = self.parser.get_preset_headers()
         inst_headers = self.parser.get_instrument_headers()
         for idx, preset in enumerate(preset_headers):
-            if not any(preset.values()):
-                continue
-
             raw_zones = self.parser.get_preset_zones(idx)
             translated_zones = []
             for zone in raw_zones:
