@@ -699,18 +699,18 @@ class SoundFontCompiler:
 
         return start_loop, end_loop
 
-    def _load_instruments(self):
+    def _load_json_files(self, subdir_name):
         """
-        Loads JSON files from the instruments directory.
+        Loads all JSON files from a subdirectory in parallel, preserving sorted order.
         """
-        instruments_dir = self.input_dir / "instruments"
+        target_dir = self.input_dir / subdir_name
 
-        if not instruments_dir.exists():
-            raise FileNotFoundError(f"instruments directory not found in {self.input_dir}")
+        if not target_dir.exists():
+            raise FileNotFoundError(f"{subdir_name} directory not found in {self.input_dir}")
 
-        json_files = sorted(instruments_dir.rglob("*.json"))
+        json_files = sorted(target_dir.rglob("*.json"))
 
-        # Process in parallel with progress display, preserving order
+        # Process in parallel, preserving order
         with ThreadPoolExecutor() as executor:
             # Submit all tasks and map futures to their index
             future_to_index = {
@@ -732,45 +732,20 @@ class SoundFontCompiler:
 
             # Sort by original index to preserve order
             results_with_index.sort(key=lambda x: x[0])
-            self.instruments = [data for _, data in results_with_index]
+            return [data for _, data in results_with_index]
 
+    def _load_instruments(self):
+        """
+        Loads JSON files from the instruments directory.
+        """
+        self.instruments = self._load_json_files("instruments")
         logger.info("Loaded: %d instrument files from instruments/", len(self.instruments))
 
     def _load_presets(self):
         """
         Loads JSON files from the presets directory.
         """
-        presets_dir = self.input_dir / "presets"
-
-        if not presets_dir.exists():
-            raise FileNotFoundError(f"presets directory not found in {self.input_dir}")
-
-        json_files = sorted(presets_dir.rglob("*.json"))
-
-        # Process in parallel with progress display, preserving order
-        with ThreadPoolExecutor() as executor:
-            # Submit all tasks and map futures to their index
-            future_to_index = {
-                executor.submit(self._load_json_file, json_path): idx
-                for idx, json_path in enumerate(json_files)
-            }
-
-            # Collect results with their original indices
-            results_with_index = []
-            for future in as_completed(future_to_index):
-                try:
-                    data = future.result()
-                    idx = future_to_index[future]
-                    results_with_index.append((idx, data))
-                except Exception as e:
-                    idx = future_to_index[future]
-                    e.add_note(f"While loading {json_files[idx]}")
-                    raise
-
-            # Sort by original index to preserve order
-            results_with_index.sort(key=lambda x: x[0])
-            self.presets = [data for _, data in results_with_index]
-
+        self.presets = self._load_json_files("presets")
         logger.info("Loaded: %d preset files from presets/", len(self.presets))
 
     def _load_json_file(self, json_path):
