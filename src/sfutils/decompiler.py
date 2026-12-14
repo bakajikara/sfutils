@@ -20,7 +20,6 @@ import sys
 import threading
 from pathlib import Path
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from abc import ABC, abstractmethod
 
 import numpy as np
 import soundfile as sf
@@ -48,24 +47,11 @@ def sanitize_filename(name):
     ).strip()
 
 
-class SoundFontDecompiler(ABC):
+class SoundFontDecompiler:
     """
     Decompiles a SoundFont file into a directory structure.
     Automatically handles SF2 (PCM) and SF3 (Ogg Vorbis) formats.
     """
-    def __new__(cls, sf_path, output_dir, split_stereo=False, progress_callback=None):
-        """
-        Factory method to create a SoundFontDecompiler instance.
-        """
-        parser_for_check = SoundFontParser(sf_path)
-        version = parser_for_check.get_version()
-
-        if version.startswith("3"):
-            instance = super().__new__(_SF3Decompiler)
-        else:
-            instance = super().__new__(_SF2Decompiler)
-
-        return instance
 
     def __init__(self, sf_path, output_dir, split_stereo=False, progress_callback=None):
         """
@@ -83,6 +69,8 @@ class SoundFontDecompiler(ABC):
         self.sample_id_to_name = {}
         self.split_stereo = split_stereo
         self.progress_callback = progress_callback
+        self._version = "2.01"
+        self._is_sf3 = False
 
         # Track existing files in the output directory
         self.existing_files_map = {}  # Maps basename -> full path
@@ -102,6 +90,8 @@ class SoundFontDecompiler(ABC):
         """
         logger.info("Parsing file: %s", self.sf_path)
         self.parser.parse()
+        self._version = self.parser.get_version()
+        self._is_sf3 = self._version.startswith("3")
 
         # Create output directory
         self.output_dir.mkdir(parents=True, exist_ok=True)
@@ -305,7 +295,7 @@ class SoundFontDecompiler(ABC):
             return b""
 
         # Warn if SoundFont version is below 2.04, but preserve 24-bit data
-        version_str = self.parser.get_version()
+        version_str = self._version
         try:
             major, minor = map(int, version_str.split(".")[:2])
         except ValueError:
@@ -473,12 +463,25 @@ class SoundFontDecompiler(ABC):
         """
         return self._write_single_channel_sample(task["idx"], task["header"], task["basename"], smpl_data, sm24_data, task["is_broken_pair"])
 
-    @abstractmethod
     def _process_combined_stereo_task(self, task, smpl_data, sm24_data):
         """
         Processes a combined stereo sample task.
         """
-        pass
+        basename = task["basename"]
+        left_h, right_h, left_idx, right_idx = self._get_left_right_pair(task)
+
+        if self.split_stereo or self._is_sf3:
+            # Split stereo into separate files
+            left_result = self._write_single_channel_sample(left_idx, left_h, basename, smpl_data, sm24_data)
+            right_result = self._write_single_channel_sample(right_idx, right_h, basename, smpl_data, sm24_data)
+            # Combine results
+            combined_result = {}
+            combined_result.update(left_result)
+            combined_result.update(right_result)
+            return combined_result
+        else:
+            # Combined stereo file
+            return self._write_combined_stereo_sample(left_idx, left_h, right_idx, right_h, basename, smpl_data, sm24_data)
 
     def _get_left_right_pair(self, task):
         """
@@ -532,26 +535,144 @@ class SoundFontDecompiler(ABC):
 
         return {idx: basename}
 
-    @abstractmethod
     def _get_audio_extension(self):
         """
-        Returns the audio file extension for this format.
+        Returns the audio file extension for the detected format.
         """
-        pass
+        if self._is_sf3:
+            return ".ogg"
+        return ".flac"
 
-    @abstractmethod
     def _write_single_channel_audio_data(self, output_path, header, smpl_data, sm24_data):
         """
         Writes the audio data for a single channel to a specific path.
         """
-        pass
+        if self._is_sf3:
+            ogg_data = smpl_data[header["start"]:header["end"]]
+            # Write raw Ogg Vorbis bytes without re-encoding
+            with open(output_path, "wb") as f:
+                f.write(ogg_data)
+            return
 
-    @abstractmethod
+        audio_data = smpl_data[header["start"] * 2:header["end"] * 2]
+        audio_data_24_lsb = sm24_data[header["start"]:header["end"]] if sm24_data else b""
+        is_24bit = any(audio_data_24_lsb)
+
+        audio_pcm = np.frombuffer(audio_data, dtype=np.int16)
+
+        # Handle 24-bit LSB data if available
+        if is_24bit:
+            audio_pcm_24_lsb = np.frombuffer(audio_data_24_lsb, dtype=np.uint8)
+            audio_pcm = (audio_pcm.astype(np.int32) << 16) + (audio_pcm_24_lsb.astype(np.int32) << 8)
+
+        # Write mono FLAC file
+        sf.write(output_path, audio_pcm, header["sample_rate"], subtype="PCM_24" if is_24bit else "PCM_16")
+
+    def _write_combined_stereo_sample(self, left_idx, left_h, right_idx, right_h, basename, smpl_data, sm24_data):
+        """
+        Writes a combined stereo sample to a FLAC file.
+        """
+        # Get output paths
+        audio_path = self._get_output_path("samples", basename, ".flac")
+        json_path = self._get_output_path("samples", basename, ".json")
+
+        # Write audio data
+        self._write_combined_stereo_audio_data(audio_path, left_h, right_h, smpl_data, sm24_data)
+        self._record_written_file(audio_path)
+
+        # Save metadata to JSON (as relative positions)
+        self._write_sample_metadata(json_path, basename, "stereo", left_h)
+        self._record_written_file(json_path)
+
+        return {
+            left_idx: basename,
+            right_idx: basename
+        }
+
+    def _write_combined_stereo_audio_data(self, output_path, left_header, right_header, smpl_data, sm24_data):
+        # Extract left channel data
+        left_audio_data = smpl_data[left_header["start"] * 2:left_header["end"] * 2]
+        left_audio_data_24_lsb = sm24_data[left_header["start"]:left_header["end"]] if sm24_data else b""
+        left_audio_pcm = np.frombuffer(left_audio_data, dtype=np.int16)
+
+        # Extract right channel data
+        right_audio_data = smpl_data[right_header["start"] * 2:right_header["end"] * 2]
+        right_audio_data_24_lsb = sm24_data[right_header["start"]:right_header["end"]] if sm24_data else b""
+        right_audio_pcm = np.frombuffer(right_audio_data, dtype=np.int16)
+
+        # Handle 24-bit LSB data if available
+        is_24bit = any(left_audio_data_24_lsb) or any(right_audio_data_24_lsb)
+        if is_24bit:
+            left_audio_pcm_24_lsb = np.frombuffer(left_audio_data_24_lsb, dtype=np.uint8)
+            left_audio_pcm = (left_audio_pcm.astype(np.int32) << 16) + (left_audio_pcm_24_lsb.astype(np.int32) << 8)
+            right_audio_pcm_24_lsb = np.frombuffer(right_audio_data_24_lsb, dtype=np.uint8)
+            right_audio_pcm = (right_audio_pcm.astype(np.int32) << 16) + (right_audio_pcm_24_lsb.astype(np.int32) << 8)
+
+        # Ensure both channels have the same length
+        min_length = min(len(left_audio_pcm), len(right_audio_pcm))
+        left_audio_pcm = left_audio_pcm[:min_length]
+        right_audio_pcm = right_audio_pcm[:min_length]
+
+        # Combine into stereo array
+        stereo_pcm = np.column_stack((left_audio_pcm, right_audio_pcm))
+
+        # Write stereo FLAC file
+        sf.write(output_path, stereo_pcm, left_header["sample_rate"], subtype="PCM_24" if is_24bit else "PCM_16")
+
     def _write_sample_metadata(self, path, sample_name, sample_type, header):
         """
         Writes sample metadata to a JSON file.
+        Note: start/end are omitted as they will be calculated during compilation.
         """
-        pass
+        if self._is_sf3:
+            # For SF3, loop positions are already stored as relative offsets
+            rel_start_loop = header["start_loop"]
+            rel_end_loop = header["end_loop"]
+        else:
+            # Calculate relative loop positions
+            sample_length = header["end"] - header["start"]
+            rel_start_loop = header["start_loop"] - header["start"]
+            rel_end_loop = header["end_loop"] - header["start"]
+
+            # Validate loop points: they must be within [0, sample_length] and start_loop <= end_loop
+            # If invalid (negative, too large, or reversed), reset to 0
+            if rel_start_loop < 0 or rel_start_loop > sample_length:
+                logger.warning(
+                    "Invalid loop points in sample \"%s\" (start_loop=%d, sample_length=%d). Resetting to 0.",
+                    sample_name,
+                    rel_start_loop,
+                    sample_length,
+                )
+                rel_start_loop = 0
+            if rel_end_loop < 0 or rel_end_loop > sample_length:
+                logger.warning(
+                    "Invalid loop points in sample \"%s\" (end_loop=%d, sample_length=%d). Resetting to 0.",
+                    sample_name,
+                    rel_end_loop,
+                    sample_length,
+                )
+                rel_end_loop = 0
+            if rel_start_loop > rel_end_loop:
+                logger.warning(
+                    "Invalid loop points in sample \"%s\" (start_loop=%d > end_loop=%d). Resetting to 0.",
+                    sample_name,
+                    rel_start_loop,
+                    rel_end_loop,
+                )
+                rel_start_loop = 0
+                rel_end_loop = 0
+
+        metadata = {
+            "sample_name": sample_name,
+            "sample_type": sample_type,
+            "start_loop": rel_start_loop,
+            "end_loop": rel_end_loop,
+            "original_key": header["original_key"],
+            "correction": header["correction"]
+        }
+
+        with open(path, "w", encoding="utf-8") as f:
+            json.dump(metadata, f, indent=2, ensure_ascii=False)
 
     def _export_instruments(self):
         """
@@ -703,215 +824,6 @@ class SoundFontDecompiler(ABC):
                 break
         # Remove trailing symbols
         return common.rstrip("_-( ") or left_name
-
-
-class _SF2Decompiler(SoundFontDecompiler):
-    """
-    Decompiler for SF2 files (PCM audio).
-    """
-
-    def _get_audio_extension(self):
-        """
-        Returns the audio file extension for SF2 format.
-        """
-        return ".flac"
-
-    def _process_combined_stereo_task(self, task, smpl_data, sm24_data):
-        """
-        Processes a combined stereo sample task.
-        """
-        basename = task["basename"]
-
-        left_h, right_h, left_idx, right_idx = self._get_left_right_pair(task)
-
-        if self.split_stereo:
-            # Split stereo into separate files
-            left_result = self._write_single_channel_sample(left_idx, left_h, basename, smpl_data, sm24_data)
-            right_result = self._write_single_channel_sample(right_idx, right_h, basename, smpl_data, sm24_data)
-            # Combine results
-            combined_result = {}
-            combined_result.update(left_result)
-            combined_result.update(right_result)
-            return combined_result
-        else:
-            # Combined stereo file
-            return self._write_combined_stereo_sample(left_idx, left_h, right_idx, right_h, basename, smpl_data, sm24_data)
-
-    def _write_single_channel_audio_data(self, output_path, header, smpl_data, sm24_data):
-        """
-        Writes the audio data for a single channel to a FLAC file.
-        """
-        audio_data = smpl_data[header["start"] * 2:header["end"] * 2]
-        audio_data_24_lsb = sm24_data[header["start"]:header["end"]] if sm24_data else b""
-        is_24bit = any(audio_data_24_lsb)
-
-        audio_pcm = np.frombuffer(audio_data, dtype=np.int16)
-
-        # Handle 24-bit LSB data if available
-        if is_24bit:
-            audio_pcm_24_lsb = np.frombuffer(audio_data_24_lsb, dtype=np.uint8)
-            audio_pcm = (audio_pcm.astype(np.int32) << 16) + (audio_pcm_24_lsb.astype(np.int32) << 8)
-
-        # Write mono FLAC file
-        sf.write(output_path, audio_pcm, header["sample_rate"], subtype="PCM_24" if is_24bit else "PCM_16")
-
-    def _write_combined_stereo_sample(self, left_idx, left_h, right_idx, right_h, basename, smpl_data, sm24_data):
-        """
-        Writes a combined stereo sample to a FLAC file.
-        """
-        # Get output paths
-        audio_path = self._get_output_path("samples", basename, ".flac")
-        json_path = self._get_output_path("samples", basename, ".json")
-
-        # Write audio data
-        self._write_combined_stereo_audio_data(audio_path, left_h, right_h, smpl_data, sm24_data)
-        self._record_written_file(audio_path)
-
-        # Save metadata to JSON (as relative positions)
-        self._write_sample_metadata(json_path, basename, "stereo", left_h)
-        self._record_written_file(json_path)
-
-        return {
-            left_idx: basename,
-            right_idx: basename
-        }
-
-    def _write_combined_stereo_audio_data(self, output_path, left_header, right_header, smpl_data, sm24_data):
-        # Extract left channel data
-        left_audio_data = smpl_data[left_header["start"] * 2:left_header["end"] * 2]
-        left_audio_data_24_lsb = sm24_data[left_header["start"]:left_header["end"]] if sm24_data else b""
-        left_audio_pcm = np.frombuffer(left_audio_data, dtype=np.int16)
-
-        # Extract right channel data
-        right_audio_data = smpl_data[right_header["start"] * 2:right_header["end"] * 2]
-        right_audio_data_24_lsb = sm24_data[right_header["start"]:right_header["end"]] if sm24_data else b""
-        right_audio_pcm = np.frombuffer(right_audio_data, dtype=np.int16)
-
-        # Handle 24-bit LSB data if available
-        is_24bit = any(left_audio_data_24_lsb) or any(right_audio_data_24_lsb)
-        if is_24bit:
-            left_audio_pcm_24_lsb = np.frombuffer(left_audio_data_24_lsb, dtype=np.uint8)
-            left_audio_pcm = (left_audio_pcm.astype(np.int32) << 16) + (left_audio_pcm_24_lsb.astype(np.int32) << 8)
-            right_audio_pcm_24_lsb = np.frombuffer(right_audio_data_24_lsb, dtype=np.uint8)
-            right_audio_pcm = (right_audio_pcm.astype(np.int32) << 16) + (right_audio_pcm_24_lsb.astype(np.int32) << 8)
-
-        # Ensure both channels have the same length
-        min_length = min(len(left_audio_pcm), len(right_audio_pcm))
-        left_audio_pcm = left_audio_pcm[:min_length]
-        right_audio_pcm = right_audio_pcm[:min_length]
-
-        # Combine into stereo array
-        stereo_pcm = np.column_stack((left_audio_pcm, right_audio_pcm))
-
-        # Write stereo FLAC file
-        sf.write(output_path, stereo_pcm, left_header["sample_rate"], subtype="PCM_24" if is_24bit else "PCM_16")
-
-    def _write_sample_metadata(self, path, sample_name, sample_type, header):
-        """
-        Writes sample metadata to a JSON file.
-        Note: start/end are omitted as they will be calculated during compilation.
-        """
-        # Calculate relative loop positions
-        sample_length = header["end"] - header["start"]
-        rel_start_loop = header["start_loop"] - header["start"]
-        rel_end_loop = header["end_loop"] - header["start"]
-
-        # Validate loop points: they must be within [0, sample_length] and start_loop <= end_loop
-        # If invalid (negative, too large, or reversed), reset to 0
-        if rel_start_loop < 0 or rel_start_loop > sample_length:
-            logger.warning(
-                "Invalid loop points in sample \"%s\" (start_loop=%d, sample_length=%d). Resetting to 0.",
-                sample_name,
-                rel_start_loop,
-                sample_length,
-            )
-            rel_start_loop = 0
-        if rel_end_loop < 0 or rel_end_loop > sample_length:
-            logger.warning(
-                "Invalid loop points in sample \"%s\" (end_loop=%d, sample_length=%d). Resetting to 0.",
-                sample_name,
-                rel_end_loop,
-                sample_length,
-            )
-            rel_end_loop = 0
-        if rel_start_loop > rel_end_loop:
-            logger.warning(
-                "Invalid loop points in sample \"%s\" (start_loop=%d > end_loop=%d). Resetting to 0.",
-                sample_name,
-                rel_start_loop,
-                rel_end_loop,
-            )
-            rel_start_loop = 0
-            rel_end_loop = 0
-
-        metadata = {
-            "sample_name": sample_name,
-            "sample_type": sample_type,
-            "start_loop": rel_start_loop,
-            "end_loop": rel_end_loop,
-            "original_key": header["original_key"],
-            "correction": header["correction"]
-        }
-
-        with open(path, "w", encoding="utf-8") as f:
-            json.dump(metadata, f, indent=2, ensure_ascii=False)
-
-
-class _SF3Decompiler(SoundFontDecompiler):
-    """
-    Decompiler for SF3 files (Ogg Vorbis audio).
-    """
-
-    def _get_audio_extension(self):
-        """
-        Returns the audio file extension for SF3 format.
-        """
-        return ".ogg"
-
-    def _process_combined_stereo_task(self, task, smpl_data, sm24_data):
-        """
-        Processes a combined stereo sample task.
-        Always splits stereo into separate files for SF3.
-        """
-        basename = task["basename"]
-
-        left_h, right_h, left_idx, right_idx = self._get_left_right_pair(task)
-
-        # Always split stereo into separate files
-        left_result = self._write_single_channel_sample(left_idx, left_h, basename, smpl_data, sm24_data)
-        right_result = self._write_single_channel_sample(right_idx, right_h, basename, smpl_data, sm24_data)
-        # Combine results
-        combined_result = {}
-        combined_result.update(left_result)
-        combined_result.update(right_result)
-        return combined_result
-
-    def _write_single_channel_audio_data(self, output_path, header, smpl_data, sm24_data):
-        """
-        Writes the audio data for a single channel to an Ogg Vorbis file.
-        """
-        ogg_data = smpl_data[header["start"]:header["end"]]
-
-        # Write raw Ogg Vorbis bytes without re-encoding
-        with open(output_path, "wb") as f:
-            f.write(ogg_data)
-
-    def _write_sample_metadata(self, path, sample_name, sample_type, header):
-        """
-        Writes sample metadata to a JSON file.
-        For SF3, loop positions are stored as relative offsets.
-        """
-        metadata = {
-            "sample_name": sample_name,
-            "sample_type": sample_type,
-            "start_loop": header["start_loop"],
-            "end_loop": header["end_loop"],
-            "original_key": header["original_key"],
-            "correction": header["correction"]
-        }
-
-        with open(path, "w", encoding="utf-8") as f:
-            json.dump(metadata, f, indent=2, ensure_ascii=False)
 
 
 def main():
