@@ -188,3 +188,31 @@ def test_info_irom_iver_extra_and_length_validation(tmp_path):
     (out_dir / "info.json").write_text(json.dumps(info), encoding="utf-8")
     with pytest.raises(ValueError, match="exceeds max length"):
         SoundFontCompiler(out_dir, str(tmp_path / "too_long.sf2")).compile()
+
+
+def test_unresolved_sample_and_instrument_references_raise_error(tmp_path):
+    """Missing sample or instrument references raise ValueError."""
+    import json
+    from sfutils import SoundFontCompiler
+    from tests.sf_builder import build_minimal_sf2
+
+    sf2_in = build_minimal_sf2(tmp_path / "base.sf2")
+    work_dir = tmp_path / "work"
+    SoundFontDecompiler(sf2_in, work_dir).decompile()
+
+    inst_path = work_dir / "instruments" / "TestInst.json"
+    inst_data = json.loads(inst_path.read_text(encoding="utf-8"))
+    inst_data["zones"][0]["generators"]["sample"] = "DoesNotExist"
+    inst_path.write_text(json.dumps(inst_data), encoding="utf-8")
+    with pytest.raises(ValueError, match="Sample reference not found"):
+        SoundFontCompiler(work_dir, str(tmp_path / "bad_sample.sf2")).compile()
+
+    inst_data["zones"][0]["generators"]["sample"] = "SineA4"
+    inst_path.write_text(json.dumps(inst_data), encoding="utf-8")
+
+    preset_path = work_dir / "presets" / "000-000_TestPreset.json"
+    preset_data = json.loads(preset_path.read_text(encoding="utf-8"))
+    preset_data["zones"][0]["generators"]["instrument"] = "NoSuchInstrument"
+    preset_path.write_text(json.dumps(preset_data), encoding="utf-8")
+    with pytest.raises(ValueError, match="Instrument reference not found"):
+        SoundFontCompiler(work_dir, str(tmp_path / "bad_inst.sf2")).compile()
