@@ -74,7 +74,8 @@ class SoundFontDecompiler:
         self._is_sf3 = False
 
         # Track existing files in the output directory
-        self.existing_files_map = {}  # Maps basename -> full path
+        self.existing_files_by_name = {}
+        self.existing_files_by_stem = {}
         self.written_files = set()  # Track files written during this run
         self._written_files_lock = threading.Lock()
 
@@ -115,7 +116,7 @@ class SoundFontDecompiler:
     def _scan_existing_files(self):
         """
         Scans the output directory for existing files in samples/, instruments/, and presets/ subdirectories.
-        Creates a mapping of (subdir_name, basename) -> full path for later lookup.
+        Populates lookup maps by full filename and by stem.
         Raises an error if duplicate filenames with the same extension are found within the same subdirectory hierarchy.
         """
         files_by_subdir = scan_project_files(self.output_dir, "output")
@@ -124,13 +125,13 @@ class SoundFontDecompiler:
             for file_path in file_paths:
                 # Store with full filename including extension
                 key_full = (subdir_name, file_path.name)
-                self.existing_files_map[key_full] = file_path
+                self.existing_files_by_name[key_full] = file_path
 
                 # Also store with stem only (without extension) for matching
                 key_stem = (subdir_name, file_path.stem)
                 # Only store if not already present to avoid overwriting
-                if key_stem not in self.existing_files_map:
-                    self.existing_files_map[key_stem] = file_path
+                if key_stem not in self.existing_files_by_stem:
+                    self.existing_files_by_stem[key_stem] = file_path
 
     def _find_existing_file(self, subdir_name, basename, extension):
         """
@@ -148,16 +149,13 @@ class SoundFontDecompiler:
 
         # Try exact match with extension first (subdir_name + full filename)
         key_full = (subdir_name, full_filename)
-        if key_full in self.existing_files_map:
-            return self.existing_files_map[key_full]
+        if key_full in self.existing_files_by_name:
+            return self.existing_files_by_name[key_full]
 
         # Try basename match (for files with same stem but different extension)
         key_stem = (subdir_name, basename)
-        if key_stem in self.existing_files_map:
-            existing_path = self.existing_files_map[key_stem]
-            # Verify it's in the correct subdirectory
-            if subdir_name in existing_path.parts:
-                return existing_path
+        if key_stem in self.existing_files_by_stem:
+            return self.existing_files_by_stem[key_stem]
 
         return None
 
