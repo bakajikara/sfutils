@@ -516,6 +516,23 @@ class SoundFontDecompiler:
             return ".ogg"
         return ".flac"
 
+    @staticmethod
+    def _extract_pcm_channel(header, smpl_data, sm24_data):
+        """
+        Extracts the 16-bit PCM array and optional 8-bit LSB bytes for a sample header.
+        """
+        audio_data = smpl_data[header["start"] * 2:header["end"] * 2]
+        audio_data_24_lsb = sm24_data[header["start"]:header["end"]] if sm24_data else b""
+        return np.frombuffer(audio_data, dtype=np.int16), audio_data_24_lsb
+
+    @staticmethod
+    def _combine_24bit_pcm(audio_pcm, audio_data_24_lsb):
+        """
+        Combines a 16-bit MSB PCM array with 8-bit LSB bytes into left-aligned int32 samples.
+        """
+        audio_pcm_24_lsb = np.frombuffer(audio_data_24_lsb, dtype=np.uint8)
+        return (audio_pcm.astype(np.int32) << 16) + (audio_pcm_24_lsb.astype(np.int32) << 8)
+
     def _write_single_channel_audio_data(self, output_path, header, smpl_data, sm24_data):
         """
         Writes the audio data for a single channel to a specific path.
@@ -527,16 +544,12 @@ class SoundFontDecompiler:
                 f.write(ogg_data)
             return
 
-        audio_data = smpl_data[header["start"] * 2:header["end"] * 2]
-        audio_data_24_lsb = sm24_data[header["start"]:header["end"]] if sm24_data else b""
-        is_24bit = any(audio_data_24_lsb)
-
-        audio_pcm = np.frombuffer(audio_data, dtype=np.int16)
+        audio_pcm, audio_data_24_lsb = self._extract_pcm_channel(header, smpl_data, sm24_data)
 
         # Handle 24-bit LSB data if available
+        is_24bit = any(audio_data_24_lsb)
         if is_24bit:
-            audio_pcm_24_lsb = np.frombuffer(audio_data_24_lsb, dtype=np.uint8)
-            audio_pcm = (audio_pcm.astype(np.int32) << 16) + (audio_pcm_24_lsb.astype(np.int32) << 8)
+            audio_pcm = self._combine_24bit_pcm(audio_pcm, audio_data_24_lsb)
 
         # Write mono FLAC file
         sf.write(output_path, audio_pcm, header["sample_rate"], subtype="PCM_24" if is_24bit else "PCM_16")
@@ -563,23 +576,15 @@ class SoundFontDecompiler:
         }
 
     def _write_combined_stereo_audio_data(self, output_path, left_header, right_header, smpl_data, sm24_data):
-        # Extract left channel data
-        left_audio_data = smpl_data[left_header["start"] * 2:left_header["end"] * 2]
-        left_audio_data_24_lsb = sm24_data[left_header["start"]:left_header["end"]] if sm24_data else b""
-        left_audio_pcm = np.frombuffer(left_audio_data, dtype=np.int16)
-
-        # Extract right channel data
-        right_audio_data = smpl_data[right_header["start"] * 2:right_header["end"] * 2]
-        right_audio_data_24_lsb = sm24_data[right_header["start"]:right_header["end"]] if sm24_data else b""
-        right_audio_pcm = np.frombuffer(right_audio_data, dtype=np.int16)
+        # Extract left and right channel data
+        left_audio_pcm, left_lsb = self._extract_pcm_channel(left_header, smpl_data, sm24_data)
+        right_audio_pcm, right_lsb = self._extract_pcm_channel(right_header, smpl_data, sm24_data)
 
         # Handle 24-bit LSB data if available
-        is_24bit = any(left_audio_data_24_lsb) or any(right_audio_data_24_lsb)
+        is_24bit = any(left_lsb) or any(right_lsb)
         if is_24bit:
-            left_audio_pcm_24_lsb = np.frombuffer(left_audio_data_24_lsb, dtype=np.uint8)
-            left_audio_pcm = (left_audio_pcm.astype(np.int32) << 16) + (left_audio_pcm_24_lsb.astype(np.int32) << 8)
-            right_audio_pcm_24_lsb = np.frombuffer(right_audio_data_24_lsb, dtype=np.uint8)
-            right_audio_pcm = (right_audio_pcm.astype(np.int32) << 16) + (right_audio_pcm_24_lsb.astype(np.int32) << 8)
+            left_audio_pcm = self._combine_24bit_pcm(left_audio_pcm, left_lsb)
+            right_audio_pcm = self._combine_24bit_pcm(right_audio_pcm, right_lsb)
 
         # Ensure both channels have the same length
         min_length = min(len(left_audio_pcm), len(right_audio_pcm))
